@@ -83,6 +83,29 @@ export interface SyncEventReceiver {
    * @throws Error if local processing fails (will prevent outbound broadcast).
    */
   receive(event: AnyControlSyncEvent): void;
+
+  /**
+   * Optional atomic local intake and outbound stamping hook.
+   * Implemented by distributed engines (e.g. LeaderlessSyncEngine) to assign
+   * causal metadata and sender connectionGeneration while committing the local
+   * operation once, returning an immutable stamped event for broadcast.
+   */
+  receiveLocalForOutbound?(event: AnyControlSyncEvent): AnyControlSyncEvent;
+
+  /**
+   * Optional accessor returning the sender's currently authorized connectionGeneration,
+   * used when retrying earlier operations across generation increments.
+   */
+  getLocalConnectionGeneration?(): number;
+}
+
+/**
+ * Capability interface implemented by distributed SyncEngines that atomically
+ * commit a local control operation once and produce a stamped outbound envelope.
+ */
+export interface CausalControlEventReceiver extends SyncEventReceiver {
+  receiveLocalForOutbound(event: AnyControlSyncEvent): AnyControlSyncEvent;
+  getLocalConnectionGeneration(): number;
 }
 
 // ── Command Outcomes ─────────────────────────────────────────
@@ -180,6 +203,12 @@ export interface ControlEventServiceConfig {
 
   /** Maximum remote peers tracked concurrently in the rate limiter (default: 64). */
   readonly maxTrackedRateLimitPeers?: number;
+
+  /** Optional static sender connectionGeneration attached when receiver does not stamp outbound events. */
+  readonly localConnectionGeneration?: number;
+
+  /** Optional dynamic provider returning the active local connectionGeneration (overrides static value). */
+  readonly getLocalConnectionGeneration?: () => number;
 }
 
 export const DEFAULT_CONTROL_CONFIG = {

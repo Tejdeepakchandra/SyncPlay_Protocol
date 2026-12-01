@@ -22,6 +22,7 @@ export type {
   RateChangeSyncEvent,
   AnyControlSyncEvent,
   SyncEventReceiver,
+  CausalControlEventReceiver,
   CommandResult,
   PublishReport,
   PublishResult,

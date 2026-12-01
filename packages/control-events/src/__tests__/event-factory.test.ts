@@ -160,6 +160,50 @@ describe('Event Factory', () => {
       expect(retryEvent.localTimestamp).toBe(2000.0);
       expect(retryEvent.origin).toBe('local');
     });
+
+    it('preserves distributed causal metadata while allowing active connectionGeneration update', () => {
+      const initialRes = createControlEvent({ type: 'PLAY', targetPositionMs: 2500 }, config, clock, 1);
+      expect(initialRes.ok).toBe(true);
+      if (!initialRes.ok) return;
+
+      const stamped = {
+        ...initialRes.value,
+        message: {
+          ...initialRes.value.message,
+          originPeerId: 'peer-alice',
+          membershipEpoch: 3,
+          logicalTimestamp: 7,
+          originSequenceNumber: 2,
+          causalContext: { 'peer-alice': 1, 'peer-bob': 4 },
+        },
+      };
+
+      const retry = createRetryEvent(stamped, { now: () => 5000 }, 2);
+
+      expect(retry.message.messageId).not.toBe(stamped.message.messageId);
+      expect(retry.message.logicalEventId).toBe(stamped.message.logicalEventId);
+      expect(retry.message.originPeerId).toBe('peer-alice');
+      expect(retry.message.membershipEpoch).toBe(3);
+      expect(retry.message.logicalTimestamp).toBe(7);
+      expect(retry.message.originSequenceNumber).toBe(2);
+      expect(retry.message.causalContext).toEqual({ 'peer-alice': 1, 'peer-bob': 4 });
+      expect(retry.message.connectionGeneration).toBe(2);
+      expect(stamped.message.connectionGeneration).toBe(1);
+    });
+
+    it('rejects non-positive connectionGeneration values', () => {
+      const invalid = createControlEvent({ type: 'PAUSE' }, config, clock, 0);
+      expect(invalid.ok).toBe(false);
+      if (!invalid.ok) {
+        expect(invalid.error.code).toBe('INVALID_ARGUMENT');
+      }
+
+      const valid = createControlEvent({ type: 'PAUSE' }, config, clock, 1);
+      expect(valid.ok).toBe(true);
+      if (valid.ok) {
+        expect(() => createRetryEvent(valid.value, clock, -1)).toThrow();
+      }
+    });
   });
 });
 

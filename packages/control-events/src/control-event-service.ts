@@ -153,8 +153,26 @@ export class ControlEventServiceImpl implements ControlEventService, IntentExecu
       };
     }
 
-    // 2. Create and semantically validate event candidate
-    const eventResult = createControlEvent(intent, this.config, this.clock);
+    // 2. Resolve optional non-stamping sender generation and create event candidate
+    const nonCausalGenResult = !this.receiver?.receiveLocalForOutbound
+      ? this.resolveOutboundGenerationSafely()
+      : undefined;
+    if (nonCausalGenResult && !nonCausalGenResult.ok) {
+      return {
+        accepted: false,
+        peerCount: 0,
+        deliveredCount: 0,
+        partialDelivery: false,
+        error: nonCausalGenResult.error,
+      };
+    }
+
+    const eventResult = createControlEvent(
+      intent,
+      this.config,
+      this.clock,
+      nonCausalGenResult?.value,
+    );
     if (!eventResult.ok) {
       const code: CommandErrorCode =
         eventResult.error.code === 'INVALID_ARGUMENT' ? 'INVALID_ARGUMENT' : 'ENGINE_ERROR';
@@ -174,10 +192,15 @@ export class ControlEventServiceImpl implements ControlEventService, IntentExecu
     // 3. Pre-record into deduplication cache
     this.dedupCache.checkAndRecord(this.config.localPeerId, logicalEventId);
 
-    // 4. Local dispatch to SyncEventReceiver
+    // 4. Local dispatch to SyncEventReceiver (atomic causal stamping if supported)
+    let outboundEvent: AnyControlSyncEvent = event;
     if (this.receiver !== null) {
       try {
-        this.receiver.receive(event);
+        if (this.receiver.receiveLocalForOutbound) {
+          outboundEvent = this.receiver.receiveLocalForOutbound(event);
+        } else {
+          this.receiver.receive(event);
+        }
         this.stats.outboundDispatchedCount++;
       } catch (err) {
         // If local receiver throws:
@@ -199,8 +222,8 @@ export class ControlEventServiceImpl implements ControlEventService, IntentExecu
       }
     }
 
-    // 5. Broadcast to connected peers in mesh
-    const publishResult = await this.publish(event);
+    // 5. Broadcast the exact stamped outbound event to connected peers in mesh
+    const publishResult = await this.publish(outboundEvent);
 
     return {
       accepted: true,
@@ -233,8 +256,20 @@ export class ControlEventServiceImpl implements ControlEventService, IntentExecu
       };
     }
 
-    // Allocate fresh messageId while preserving original logicalEventId
-    const retryEvent = createRetryEvent(event, this.clock);
+    const genResult = this.resolveOutboundGenerationSafely();
+    if (!genResult.ok) {
+      return {
+        accepted: false,
+        peerCount: 0,
+        deliveredCount: 0,
+        partialDelivery: false,
+        error: genResult.error,
+      };
+    }
+
+    // Allocate fresh messageId while preserving original logicalEventId and causal identity,
+    // updating connectionGeneration to the active sender generation when available.
+    const retryEvent = createRetryEvent(event, this.clock, genResult.value);
     const logicalEventId = retryEvent.message.logicalEventId!;
 
     // Avoid redispatching to local receiver (Requirement 1)
@@ -248,6 +283,29 @@ export class ControlEventServiceImpl implements ControlEventService, IntentExecu
       deliveredCount: publishResult.deliveredCount,
       partialDelivery: publishResult.partialDelivery,
     };
+  }
+
+  private resolveOutboundGenerationSafely():
+    | { ok: true; value: number | undefined }
+    | { ok: false; error: { code: CommandErrorCode; message: string } } {
+    const raw =
+      this.receiver?.getLocalConnectionGeneration?.() ??
+      this.config.getLocalConnectionGeneration?.() ??
+      this.config.localConnectionGeneration;
+
+    if (raw === undefined) {
+      return { ok: true, value: undefined };
+    }
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1) {
+      return {
+        ok: false,
+        error: {
+          code: 'INVALID_ARGUMENT',
+          message: `Local connectionGeneration must be a positive safe integer, got ${String(raw)}`,
+        },
+      };
+    }
+    return { ok: true, value: raw };
   }
 
   // ── Network Publishing ───────────────────────────────────────
@@ -341,10 +399,10 @@ export class ControlEventServiceImpl implements ControlEventService, IntentExecu
       return;
     }
 
-    // 3b. Stale connection generation check: drop messages from obsolete generation
+    // 3b. Stale or mismatched connection generation check: drop messages not matching authorized peer generation
     const peerStatus = this.mesh.getPeerStatus(inbound.fromPeerId);
     if (peerStatus && msg.connectionGeneration !== undefined) {
-      if (msg.connectionGeneration < peerStatus.generation) {
+      if (msg.connectionGeneration !== peerStatus.generation) {
         this.stats.inboundDroppedCount++;
         return;
       }

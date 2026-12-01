@@ -1,10 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ControlEventServiceImpl } from '../control-event-service.js';
-import type {
-  SyncEventReceiver,
-  AnyControlSyncEvent,
-  Clock,
-  ControlEventServiceConfig,
+import {
+  type SyncEventReceiver,
+  type CausalControlEventReceiver,
+  type AnyControlSyncEvent,
+  type Clock,
+  type ControlEventServiceConfig,
 } from '../types.js';
 import type { PeerMesh, InboundMessage, PeerStatus, SendResult } from '@syncplay/peer-mesh';
 import type { ProtocolMessage } from '@syncplay/protocol';
@@ -601,6 +602,123 @@ describe('ControlEventService', () => {
           },
         });
       }).not.toThrow();
+    });
+  });
+
+  describe('Causal Stamping Receiver & Connection Generation Fencing', () => {
+    it('publishes exact stamped envelope from receiveLocalForOutbound without calling receive()', async () => {
+      const mesh = createMockPeerMesh('peer-alice', connectedPeers);
+      const service = new ControlEventServiceImpl(mesh, config);
+
+      let localGeneration = 3;
+      const causalReceiver: CausalControlEventReceiver = {
+        receive: vi.fn(),
+        getLocalConnectionGeneration: () => localGeneration,
+        receiveLocalForOutbound: vi.fn((event) => ({
+          ...event,
+          message: {
+            ...event.message,
+            originPeerId: 'peer-alice',
+            membershipEpoch: 2,
+            connectionGeneration: localGeneration,
+            logicalTimestamp: 5,
+            originSequenceNumber: 4,
+            causalContext: { 'peer-alice': 3 },
+          },
+        })),
+      };
+      service.setReceiver(causalReceiver);
+
+      const res = await service.getControls().play(9000);
+      expect(res.accepted).toBe(true);
+      expect(causalReceiver.receiveLocalForOutbound).toHaveBeenCalledTimes(1);
+      expect(causalReceiver.receive).not.toHaveBeenCalled();
+
+      const stamped = (causalReceiver.receiveLocalForOutbound as ReturnType<typeof vi.fn>).mock
+        .results[0]!.value as AnyControlSyncEvent;
+      expect(mesh.send).toHaveBeenCalledWith('peer-bob', stamped.message);
+      expect(mesh.send).toHaveBeenCalledWith('peer-charlie', stamped.message);
+
+      // Simulate local rejoin advancing sender generation before retry
+      (mesh.send as ReturnType<typeof vi.fn>).mockClear();
+      localGeneration = 4;
+      const retryRes = await service.getControls().retry(stamped);
+      expect(retryRes.accepted).toBe(true);
+      expect(causalReceiver.receiveLocalForOutbound).toHaveBeenCalledTimes(1);
+      expect(causalReceiver.receive).not.toHaveBeenCalled();
+
+      const retriedMsg = (mesh.send as ReturnType<typeof vi.fn>).mock.calls[0]![1] as ProtocolMessage;
+      expect(retriedMsg.messageId).not.toBe(stamped.message.messageId);
+      expect(retriedMsg.logicalEventId).toBe(stamped.message.logicalEventId);
+      expect(retriedMsg.logicalTimestamp).toBe(5);
+      expect(retriedMsg.originSequenceNumber).toBe(4);
+      expect(retriedMsg.connectionGeneration).toBe(4);
+    });
+
+    it('drops inbound messages whose connectionGeneration does not match authorized peer generation', () => {
+      const peersAtGen2: PeerStatus[] = [
+        {
+          peerId: 'peer-bob',
+          state: 'CONNECTED',
+          dataChannelState: 'open',
+          generation: 2,
+          lastUpdatedAt: 1000,
+        },
+      ];
+      const mesh = createMockPeerMesh('peer-alice', peersAtGen2);
+      const service = new ControlEventServiceImpl(mesh, config);
+      const receiver: SyncEventReceiver = { receive: vi.fn() };
+      service.setReceiver(receiver);
+
+      // Stale generation 1 < 2 -> dropped
+      mesh.simulateInbound({
+        fromPeerId: 'peer-bob',
+        message: {
+          protocolVersion: 1,
+          messageType: 'PLAY',
+          sessionId: 'session-room-1',
+          senderPeerId: 'peer-bob',
+          messageId: 'msg-stale',
+          logicalEventId: 'evt-stale',
+          connectionGeneration: 1,
+          payload: {},
+        },
+      });
+
+      // Unannounced future generation 3 > 2 -> dropped
+      mesh.simulateInbound({
+        fromPeerId: 'peer-bob',
+        message: {
+          protocolVersion: 1,
+          messageType: 'PAUSE',
+          sessionId: 'session-room-1',
+          senderPeerId: 'peer-bob',
+          messageId: 'msg-future',
+          logicalEventId: 'evt-future',
+          connectionGeneration: 3,
+          payload: {},
+        },
+      });
+
+      expect(receiver.receive).not.toHaveBeenCalled();
+      expect(service.getStats().inboundDroppedCount).toBe(2);
+
+      // Matching generation 2 -> dispatched
+      mesh.simulateInbound({
+        fromPeerId: 'peer-bob',
+        message: {
+          protocolVersion: 1,
+          messageType: 'SEEK',
+          sessionId: 'session-room-1',
+          senderPeerId: 'peer-bob',
+          messageId: 'msg-ok',
+          logicalEventId: 'evt-ok',
+          connectionGeneration: 2,
+          payload: { targetPositionMs: 1200 },
+        },
+      });
+
+      expect(receiver.receive).toHaveBeenCalledTimes(1);
     });
   });
 });

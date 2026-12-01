@@ -32,6 +32,19 @@ export function generateId(prefix: string): string {
   return `${prefix}-${Date.now()}-${counter}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+function validateConnectionGeneration(connectionGeneration: number | undefined): number | undefined {
+  if (
+    connectionGeneration !== undefined &&
+    (!Number.isSafeInteger(connectionGeneration) || connectionGeneration < 1)
+  ) {
+    throw new ControlError(
+      'INVALID_ARGUMENT',
+      `connectionGeneration must be a positive safe integer, got ${connectionGeneration}`,
+    );
+  }
+  return connectionGeneration;
+}
+
 /**
  * Create a new local control event from a user intent.
  *
@@ -42,12 +55,34 @@ export function createControlEvent(
   intent: ControlIntent,
   config: ControlEventServiceConfig,
   clock: Clock,
+  connectionGeneration?: number,
 ): Result<AnyControlSyncEvent, ControlError> {
+  if (
+    connectionGeneration !== undefined &&
+    (!Number.isSafeInteger(connectionGeneration) || connectionGeneration < 1)
+  ) {
+    return {
+      ok: false,
+      error: new ControlError(
+        'INVALID_ARGUMENT',
+        `connectionGeneration must be a positive safe integer, got ${connectionGeneration}`,
+      ),
+    };
+  }
+
   const minRate = config.minPlaybackRate ?? 0.25;
   const maxRate = config.maxPlaybackRate ?? 4.0;
   const now = clock.now();
   const messageId = generateId('msg');
   const logicalEventId = generateId('evt');
+  const baseEnvelope = {
+    protocolVersion: PROTOCOL_VERSION,
+    sessionId: config.sessionId,
+    senderPeerId: config.localPeerId,
+    messageId,
+    logicalEventId,
+    ...(connectionGeneration !== undefined ? { connectionGeneration } : {}),
+  } as const;
 
   switch (intent.type) {
     case 'PLAY': {
@@ -66,12 +101,8 @@ export function createControlEvent(
 
       const event: PlaySyncEvent = {
         message: {
-          protocolVersion: PROTOCOL_VERSION,
+          ...baseEnvelope,
           messageType: 'PLAY',
-          sessionId: config.sessionId,
-          senderPeerId: config.localPeerId,
-          messageId,
-          logicalEventId,
           payload:
             intent.targetPositionMs !== undefined
               ? { targetPositionMs: intent.targetPositionMs }
@@ -99,12 +130,8 @@ export function createControlEvent(
 
       const event: PauseSyncEvent = {
         message: {
-          protocolVersion: PROTOCOL_VERSION,
+          ...baseEnvelope,
           messageType: 'PAUSE',
-          sessionId: config.sessionId,
-          senderPeerId: config.localPeerId,
-          messageId,
-          logicalEventId,
           payload:
             intent.observedPositionMs !== undefined
               ? { observedPositionMs: intent.observedPositionMs }
@@ -132,12 +159,8 @@ export function createControlEvent(
 
       const event: SeekSyncEvent = {
         message: {
-          protocolVersion: PROTOCOL_VERSION,
+          ...baseEnvelope,
           messageType: 'SEEK',
-          sessionId: config.sessionId,
-          senderPeerId: config.localPeerId,
-          messageId,
-          logicalEventId,
           payload: { targetPositionMs: intent.targetPositionMs },
         },
         localTimestamp: now,
@@ -175,12 +198,8 @@ export function createControlEvent(
 
       const event: RateChangeSyncEvent = {
         message: {
-          protocolVersion: PROTOCOL_VERSION,
+          ...baseEnvelope,
           messageType: 'RATE_CHANGE',
-          sessionId: config.sessionId,
-          senderPeerId: config.localPeerId,
-          messageId,
-          logicalEventId,
           payload: { playbackRate: intent.playbackRate },
         },
         localTimestamp: now,
@@ -207,12 +226,15 @@ export function createControlEvent(
  *
  * Core Invariant (Decision D8):
  * - Allocates a brand new messageId for the new transmission attempt.
- * - Preserves the original logicalEventId so receivers can deduplicate.
+ * - Preserves the original logicalEventId and causal identity so receivers can deduplicate.
+ * - Optionally updates transport sender connectionGeneration without mutating the source event.
  */
 export function createRetryEvent(
   event: AnyControlSyncEvent,
   clock: Clock,
+  connectionGeneration?: number,
 ): AnyControlSyncEvent {
+  const validGeneration = validateConnectionGeneration(connectionGeneration);
   const retryMessageId = generateId('msg');
 
   return {
@@ -220,7 +242,8 @@ export function createRetryEvent(
     message: {
       ...event.message,
       messageId: retryMessageId,
-      // logicalEventId is strictly preserved
+      ...(validGeneration !== undefined ? { connectionGeneration: validGeneration } : {}),
+      // logicalEventId and distributed causal metadata are strictly preserved
     },
     localTimestamp: clock.now(),
     origin: 'local',
