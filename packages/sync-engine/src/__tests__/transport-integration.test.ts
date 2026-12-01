@@ -30,6 +30,7 @@ import {
   createTransportRegistrationCapability,
 } from '../engine/leaderless-sync-engine.js';
 import { AntiEntropyManager } from '../replication/anti-entropy-manager.js';
+import { RepairSupplierService } from '../replication/repair-supplier-service.js';
 import type { AntiEntropyCallbacks, SchedulerClock } from '../replication/types.js';
 import type { StoredOperation } from '../log/types.js';
 import { SyncEngineError } from '../errors.js';
@@ -1600,6 +1601,624 @@ describe('Phase 7.4 Milestone M5: Transport Integration', () => {
       mockTransport.setConnectionState('CLOSED');
 
       expect(disconnectSpy).toHaveBeenCalledWith('peer-2');
+    });
+  });
+
+  // ── Section 6: Phase 7.5 M3.1 (M3-R7) Connection-Generation Correctness ───
+  describe('6. M3-R7 Connection-Generation Correctness & Eviction Safety', () => {
+    it('6.1 Propagates explicit previousGeneration before engine overwrite and preserves duplicate callback idempotency', () => {
+      const epochCap = createEpochTransitionCapability('coord', SESSION_ID);
+      const transportCap = createTransportRegistrationCapability('transport', SESSION_ID);
+      const engine = new LeaderlessSyncEngine({
+        localPeerId: 'peer-local',
+        sessionId: SESSION_ID,
+        localConnectionGeneration: 2,
+        epochCapability: epochCap,
+        transportCapability: transportCap,
+      });
+
+      const adapter = new TrustedTransportAdapter(engine, transportCap);
+      const mockTransport = createMockPeerMesh({
+        localPeerId: 'peer-local',
+        remotePeerId: 'peer-remote',
+        initialGeneration: 1,
+      });
+
+      const aem = new AntiEntropyManager(
+        engine,
+        adapter.createAntiEntropyCallbacks(mockTransport.mesh),
+        {},
+        clock,
+      );
+      const genChangedSpy = vi.spyOn(aem, 'onPeerGenerationChanged');
+      adapter.setAntiEntropyManager(aem);
+      adapter.bindPeerMesh(mockTransport.mesh);
+
+      // Initial seed CONNECTED at gen 1: previousGeneration was undefined
+      expect(genChangedSpy).toHaveBeenNthCalledWith(1, 'peer-remote', 1, undefined);
+
+      // Duplicate same-generation CONNECTED while open: previousGeneration === 1 === newGen
+      mockTransport.setDataChannelState('open');
+      expect(genChangedSpy).toHaveBeenLastCalledWith('peer-remote', 1, 1);
+
+      // Add gap -> request dispatched to peer-remote (gen 1) -> timeout puts peer-remote in attemptedSuppliers
+      aem.repairPipeline.recordPeerDigestKnowledge(
+        makeStateDigest('peer-remote', { 'origin-X': 5 }, { connectionGeneration: 1 }),
+      );
+      aem.repairPipeline.addGaps([{ originPeerId: 'origin-X', fromSequence: 1, toSequence: 5 }]);
+      expect(mockTransport.getSentRaw()).toHaveLength(1);
+      clock.advance(1600); // Timeout 1 -> pending backoff retry
+
+      // Duplicate same-generation CONNECTED callback does NOT clear attemptedSuppliers
+      mockTransport.setDataChannelState('open');
+      expect(
+        (aem.repairPipeline as any).pendingGaps[0]?.attemptedSuppliers.has('peer-remote'),
+      ).toBe(true);
+
+      // Clear pipeline tracking to verify TrustedTransportAdapter passes previousGeneration=1 BEFORE overwrite
+      (aem.repairPipeline as any).lastKnownPeerGenerations.delete('peer-remote');
+      genChangedSpy.mockClear();
+      mockTransport.setGeneration(2);
+      // adapter captured previousGeneration=1 BEFORE engine.peerGenerations became 2!
+      expect(genChangedSpy).toHaveBeenCalledWith('peer-remote', 2, 1);
+      expect(
+        (aem.repairPipeline as any).pendingGaps[0]?.attemptedSuppliers.has('peer-remote') ?? false,
+      ).toBe(false);
+
+      // Duplicate callback delivery at generation 2 is idempotent
+      expect(() => aem.onPeerGenerationChanged('peer-remote', 2, 1)).not.toThrow();
+
+      aem.dispose();
+      engine.dispose();
+    });
+
+    it('6.2 Stamps sender own localConnectionGeneration conditionally and never stamps recipient generation', () => {
+      const epochCap = createEpochTransitionCapability('coord', SESSION_ID);
+      const transportCap = createTransportRegistrationCapability('transport', SESSION_ID);
+
+      // A: Unconfigured local generation preserves omitted envelope field and 65,536-byte baseline
+      const unconfEngine = new LeaderlessSyncEngine({
+        localPeerId: 'supplier-peer',
+        sessionId: SESSION_ID,
+        epochCapability: epochCap,
+        transportCapability: transportCap,
+      });
+      unconfEngine.authorizePeerGeneration('requester-peer', 4);
+      expect(unconfEngine.hasExplicitLocalConnectionGeneration()).toBe(false);
+
+      const unconfAdapter = new TrustedTransportAdapter(unconfEngine, transportCap);
+      const batch: OperationBatchPayload = {
+        requestId: 'req-unconf',
+        sessionId: SESSION_ID,
+        originPeerId: 'origin-1',
+        fromSequence: 1,
+        toSequence: 1,
+        membershipEpoch: 1,
+        operations: [createStoredOperation('origin-1', 1)],
+      };
+
+      let unconfWire = '';
+      unconfAdapter.sendRepairResponse('requester-peer', batch, 4, (json) => {
+        unconfWire = json;
+        return true;
+      });
+      const parsedUnconf = JSON.parse(unconfWire);
+      expect(parsedUnconf.connectionGeneration).toBeUndefined();
+      const unconfOverhead = new RepairSupplierService(unconfEngine, {
+        onBroadcastDigest: vi.fn(),
+      }).measureEnvelopeOverhead('origin-1', 'req-unconf');
+      expect(new TextEncoder().encode(unconfWire).byteLength).toBe(
+        unconfOverhead + new TextEncoder().encode(JSON.stringify(batch)).byteLength,
+      );
+
+      // B: Explicitly configured localConnectionGeneration=3 stamps 3 (NEVER recipient's 7!)
+      const confEngine = new LeaderlessSyncEngine({
+        localPeerId: 'supplier-peer',
+        sessionId: SESSION_ID,
+        localConnectionGeneration: 3,
+        epochCapability: epochCap,
+        transportCapability: transportCap,
+      });
+      confEngine.authorizePeerGeneration('requester-peer', 7);
+      expect(confEngine.hasExplicitLocalConnectionGeneration()).toBe(true);
+      expect(confEngine.getLocalConnectionGeneration()).toBe(3);
+
+      const confAdapter = new TrustedTransportAdapter(confEngine, transportCap);
+      let respWire = '';
+      confAdapter.sendRepairResponse('requester-peer', batch, 7, (json) => {
+        respWire = json;
+        return true;
+      });
+      expect(JSON.parse(respWire).connectionGeneration).toBe(3);
+
+      let reqWire = '';
+      confAdapter.sendRepairRequest(
+        'requester-peer',
+        {
+          requestId: 'req-out',
+          sessionId: SESSION_ID,
+          requesterPeerId: 'supplier-peer',
+          targetOriginPeerId: 'origin-1',
+          originPeerId: 'origin-1',
+          fromSequence: 1,
+          toSequence: 1,
+          membershipEpoch: 1,
+        },
+        7,
+        (json) => {
+          reqWire = json;
+          return true;
+        },
+      );
+      expect(JSON.parse(reqWire).connectionGeneration).toBe(3);
+
+      // Verify exact byte overhead parity when padded up to 65,536-byte boundary
+      const supplierService = new RepairSupplierService(confEngine, {
+        onBroadcastDigest: vi.fn(),
+      });
+      const measuredOverhead = supplierService.measureEnvelopeOverhead('origin-1', 'req-limit-gen');
+      const paddedBatch: OperationBatchPayload = {
+        ...batch,
+        requestId: 'req-limit-gen',
+        operations: [
+          createStoredOperation('origin-1', 1, 10, {
+            payload: { targetPositionMs: 1000, pad: '' },
+          }),
+        ],
+      };
+      const baseBatchBytes = new TextEncoder().encode(JSON.stringify(paddedBatch)).byteLength;
+      const neededPad = 65536 - measuredOverhead - baseBatchBytes;
+      (paddedBatch.operations[0]!.payload as any).pad = 'x'.repeat(neededPad);
+
+      let sentExactBytes = 0;
+      const okExact = confAdapter.sendRepairResponse(
+        'requester-peer',
+        paddedBatch,
+        7,
+        (json) => {
+          sentExactBytes = new TextEncoder().encode(json).byteLength;
+          return true;
+        },
+        65536,
+      );
+      expect(okExact).toBe(true);
+      expect(sentExactBytes).toBe(65536);
+
+      unconfEngine.dispose();
+      confEngine.dispose();
+    });
+
+    it('6.3 Protects config.localPeerId from 64-entry peerGenerations eviction policy and filters mismatched inbound generations', () => {
+      const epochCap = createEpochTransitionCapability('coord', SESSION_ID);
+      const transportCap = createTransportRegistrationCapability('transport', SESSION_ID);
+
+      // Post-construction explicit local registration also flips false -> true
+      const engine = new LeaderlessSyncEngine({
+        localPeerId: 'local-peer',
+        sessionId: SESSION_ID,
+        epochCapability: epochCap,
+        transportCapability: transportCap,
+      });
+      expect(engine.hasExplicitLocalConnectionGeneration()).toBe(false);
+      engine.authorizePeerGeneration('local-peer', 5);
+      expect(engine.hasExplicitLocalConnectionGeneration()).toBe(true);
+      expect(engine.getLocalConnectionGeneration()).toBe(5);
+
+      // Register > 64 distinct remote peers (70 total) -> local-peer must NEVER be evicted
+      for (let i = 1; i <= 70; i++) {
+        engine.authorizePeerGeneration(`remote-${i}`, 1);
+      }
+      expect(engine.getPeerGeneration('local-peer')).toBe(5);
+      expect(engine.getLocalConnectionGeneration()).toBe(5);
+      expect(engine.hasExplicitLocalConnectionGeneration()).toBe(true);
+
+      // Verify TrustedTransportAdapter still stamps 5 and inbound mismatched outer gen drops safely
+      const adapter = new TrustedTransportAdapter(engine, transportCap);
+      const mockTransport = createMockPeerMesh({
+        localPeerId: 'local-peer',
+        remotePeerId: 'peer-remote',
+        initialGeneration: 2,
+      });
+      adapter.bindPeerMesh(mockTransport.mesh);
+      const callbacks = adapter.createAntiEntropyCallbacks(mockTransport.mesh);
+      const aem = new AntiEntropyManager(engine, callbacks, {}, clock);
+      adapter.setAntiEntropyManager(aem);
+
+      const serveSpy = vi.spyOn(aem, 'serveRepairRequest');
+      mockTransport.deliverInbound('peer-remote', {
+        protocolVersion: PROTOCOL_VERSION,
+        messageType: 'REPAIR_REQUEST',
+        sessionId: SESSION_ID,
+        senderPeerId: 'peer-remote',
+        connectionGeneration: 1, // Stale vs peerStatus.generation === 2
+        messageId: 'req-stale-outer',
+        membershipEpoch: 1,
+        payload: {
+          requestId: 'e1074a9a-f4ef-4b9e-b2d3-18ef557163ef',
+          sessionId: SESSION_ID,
+          requesterPeerId: 'peer-remote',
+          targetOriginPeerId: 'origin-1',
+          originPeerId: 'origin-1',
+          fromSequence: 1,
+          toSequence: 1,
+          membershipEpoch: 1,
+        },
+      } as any);
+      expect(serveSpy).not.toHaveBeenCalled();
+
+      aem.dispose();
+      engine.dispose();
+    });
+  });
+
+  // ── Section 7: M3.1.1 Membership Epoch Validation Hardening ───
+  describe('7. M3.1.1 Membership Epoch Validation Hardening', () => {
+    it('7.1 Enforces fail-closed outer membershipEpoch across all 4 anti-entropy types and sync:* aliases', () => {
+      const epochCap = createEpochTransitionCapability('coord', SESSION_ID);
+      const transportCap = createTransportRegistrationCapability('transport', SESSION_ID);
+      const engine = new LeaderlessSyncEngine({
+        localPeerId: 'local-peer',
+        sessionId: SESSION_ID,
+        epochCapability: epochCap,
+        transportCapability: transportCap,
+      });
+      engine.transitionEpoch(2, epochCap);
+
+      const adapter = new TrustedTransportAdapter(engine, transportCap);
+      const mockTransport = createMockPeerMesh({
+        localPeerId: 'local-peer',
+        remotePeerId: 'peer-remote',
+        initialGeneration: 1,
+      });
+      adapter.bindPeerMesh(mockTransport.mesh);
+      const callbacks = adapter.createAntiEntropyCallbacks(mockTransport.mesh);
+      const aem = new AntiEntropyManager(engine, callbacks, {}, clock);
+      adapter.setAntiEntropyManager(aem);
+
+      const reqSpy = vi.spyOn(adapter, 'handleInboundRepairRequest');
+      const batchSpy = vi.spyOn(adapter, 'handleInboundRepairBatch');
+      const rejSpy = vi.spyOn(adapter, 'handleInboundRepairRejected');
+      const digestSpy = vi.spyOn(aem, 'processRemoteDigest');
+      const regSupSpy = vi.spyOn(adapter, 'registerContext');
+      const regReqSpy = vi.spyOn(adapter, 'registerRequesterContext');
+
+      const validReqUuid = 'e2074a9a-f4ef-4b9e-b2d3-18ef557163ef';
+      const reqPayload: RepairRequestPayload = {
+        requestId: validReqUuid,
+        sessionId: SESSION_ID,
+        requesterPeerId: 'peer-remote',
+        targetOriginPeerId: 'origin-1',
+        fromSequence: 1,
+        toSequence: 1,
+        membershipEpoch: 2,
+      };
+      const batchPayload: OperationBatchPayload = {
+        requestId: validReqUuid,
+        sessionId: SESSION_ID,
+        supplierPeerId: 'peer-remote',
+        originPeerId: 'origin-1',
+        fromSequence: 1,
+        toSequence: 1,
+        membershipEpoch: 2,
+        operations: [
+          {
+            ...createStoredOperation('origin-1', 1),
+            membershipEpoch: 2,
+          },
+        ],
+      };
+      const rejPayload: RepairRejectedPayload = {
+        requestId: validReqUuid,
+        sessionId: SESSION_ID,
+        supplierPeerId: 'peer-remote',
+        targetOriginPeerId: 'origin-1',
+        fromSequence: 1,
+        toSequence: 1,
+        reason: 'BUSY',
+      };
+      const digestPayload = makeStateDigest('peer-remote', { 'origin-1': 1 }, { membershipEpoch: 2 });
+
+      const badOuterEpochs: Array<unknown> = [undefined, 0, -1, 1.5, Number.NaN, 1, 3];
+      const inboundSpecs: Array<{ type: string; payload: unknown }> = [
+        { type: MessageType.STATE_DIGEST, payload: digestPayload },
+        { type: SYNC_MESSAGE_TYPES.STATE_DIGEST, payload: digestPayload },
+        { type: MessageType.REPAIR_REQUEST, payload: reqPayload },
+        { type: SYNC_MESSAGE_TYPES.REPAIR_REQUEST, payload: reqPayload },
+        { type: MessageType.OPERATION_BATCH, payload: batchPayload },
+        { type: SYNC_MESSAGE_TYPES.OPERATION_BATCH, payload: batchPayload },
+        { type: MessageType.REPAIR_REJECTED, payload: rejPayload },
+        { type: SYNC_MESSAGE_TYPES.REPAIR_REJECTED, payload: rejPayload },
+      ];
+
+      for (const badEpoch of badOuterEpochs) {
+        for (const spec of inboundSpecs) {
+          mockTransport.deliverInbound('peer-remote', {
+            protocolVersion: PROTOCOL_VERSION,
+            messageType: spec.type,
+            sessionId: SESSION_ID,
+            senderPeerId: 'peer-remote',
+            messageId: `bad-${spec.type}-${String(badEpoch)}`,
+            ...(badEpoch !== undefined ? { membershipEpoch: badEpoch as number } : {}),
+            payload: spec.payload,
+          });
+        }
+      }
+
+      expect(digestSpy).not.toHaveBeenCalled();
+      expect(reqSpy).not.toHaveBeenCalled();
+      expect(batchSpy).not.toHaveBeenCalled();
+      expect(rejSpy).not.toHaveBeenCalled();
+      expect(regSupSpy).not.toHaveBeenCalled();
+      expect(regReqSpy).not.toHaveBeenCalled();
+
+      // Valid current-epoch messages (canonical and sync:* aliases) dispatch normally
+      for (const spec of inboundSpecs) {
+        mockTransport.deliverInbound('peer-remote', {
+          protocolVersion: PROTOCOL_VERSION,
+          messageType: spec.type,
+          sessionId: SESSION_ID,
+          senderPeerId: 'peer-remote',
+          messageId: `ok-${spec.type}`,
+          membershipEpoch: 2,
+          payload: spec.payload,
+        });
+      }
+
+      expect(digestSpy).toHaveBeenCalledTimes(2);
+      expect(reqSpy).toHaveBeenCalledTimes(2);
+      expect(batchSpy).toHaveBeenCalledTimes(2);
+      expect(rejSpy).toHaveBeenCalledTimes(2);
+
+      aem.dispose();
+      engine.dispose();
+    });
+
+    it('7.2 Drops stale, future, invalid, and missing outer REPAIR_REJECTED referencing an active requestId', () => {
+      const epochCap = createEpochTransitionCapability('coord', SESSION_ID);
+      const transportCap = createTransportRegistrationCapability('transport', SESSION_ID);
+      const engine = new LeaderlessSyncEngine({
+        localPeerId: 'requester-peer',
+        sessionId: SESSION_ID,
+        epochCapability: epochCap,
+        transportCapability: transportCap,
+      });
+      engine.transitionEpoch(2, epochCap);
+
+      const adapter = new TrustedTransportAdapter(engine, transportCap);
+      const mockTransport = createMockPeerMesh({
+        localPeerId: 'requester-peer',
+        remotePeerId: 'supplier-peer',
+        initialGeneration: 1,
+      });
+      adapter.bindPeerMesh(mockTransport.mesh);
+      const callbacks = adapter.createAntiEntropyCallbacks(mockTransport.mesh);
+      const aem = new AntiEntropyManager(engine, callbacks, { maxRetries: 0 }, clock);
+      adapter.setAntiEntropyManager(aem);
+
+      // Receive current epoch-2 digest from supplier-peer covering origin-A [1..3], triggering active request
+      mockTransport.deliverInbound('peer-remote', {
+        protocolVersion: PROTOCOL_VERSION,
+        messageType: 'PING',
+        sessionId: SESSION_ID,
+        senderPeerId: 'peer-remote',
+        messageId: 'ignore-non-peer',
+        payload: { probeId: 'p0' },
+      });
+      mockTransport.deliverInbound('supplier-peer', {
+        protocolVersion: PROTOCOL_VERSION,
+        messageType: MessageType.STATE_DIGEST,
+        sessionId: SESSION_ID,
+        senderPeerId: 'supplier-peer',
+        messageId: 'dig-ep2',
+        membershipEpoch: 2,
+        payload: makeStateDigest('supplier-peer', { 'origin-A': 3 }, { membershipEpoch: 2 }),
+      });
+
+      const sent = mockTransport.getSentRaw();
+      expect(sent).toHaveLength(1);
+      const activeReq = JSON.parse(sent[0]!.json).payload as RepairRequestPayload;
+      expect(activeReq.membershipEpoch).toBe(2);
+      expect(aem.getStatus().activeRequestsCount).toBe(1);
+
+      const rejSpy = vi.spyOn(adapter, 'handleInboundRepairRejected');
+      const matchingPayload: RepairRejectedPayload = {
+        requestId: activeReq.requestId,
+        sessionId: SESSION_ID,
+        supplierPeerId: 'supplier-peer',
+        targetOriginPeerId: activeReq.targetOriginPeerId,
+        fromSequence: activeReq.fromSequence,
+        toSequence: activeReq.toSequence,
+        reason: 'OUTSIDE_HORIZON',
+        retainedHorizonSequence: 10,
+      };
+
+      for (const badEpoch of [undefined, 1, 3, 0, 2.25] as Array<unknown>) {
+        for (const msgType of [MessageType.REPAIR_REJECTED, SYNC_MESSAGE_TYPES.REPAIR_REJECTED]) {
+          mockTransport.deliverInbound('supplier-peer', {
+            protocolVersion: PROTOCOL_VERSION,
+            messageType: msgType,
+            sessionId: SESSION_ID,
+            senderPeerId: 'supplier-peer',
+            messageId: `rej-${msgType}-${String(badEpoch)}`,
+            ...(badEpoch !== undefined ? { membershipEpoch: badEpoch as number } : {}),
+            payload: matchingPayload,
+          });
+        }
+      }
+
+      // Active request must remain untouched; zero exhaustion or failover triggered
+      expect(rejSpy).not.toHaveBeenCalled();
+      expect(aem.getStatus().activeRequestsCount).toBe(1);
+      expect(aem.getStatus().totalRepairsFailed).toBe(0);
+      expect(aem.getStatus().degraded).toBe(false);
+      expect(mockTransport.getSentRaw()).toHaveLength(1);
+
+      // Genuine epoch-2 REPAIR_REJECTED is accepted and retires/handles the active request
+      mockTransport.deliverInbound('supplier-peer', {
+        protocolVersion: PROTOCOL_VERSION,
+        messageType: MessageType.REPAIR_REJECTED,
+        sessionId: SESSION_ID,
+        senderPeerId: 'supplier-peer',
+        messageId: 'rej-valid-ep2',
+        membershipEpoch: 2,
+        payload: matchingPayload,
+      });
+
+      expect(rejSpy).toHaveBeenCalledTimes(1);
+      expect(aem.getStatus().activeRequestsCount).toBe(0);
+      expect(aem.getStatus().totalRepairsFailed).toBe(1);
+      expect(aem.getStatus().degraded).toBe(true);
+
+      aem.dispose();
+      engine.dispose();
+    });
+
+    it('7.3 Validates OPERATION_BATCH inner shape, sessionId, and membershipEpoch before context registration on both attached and unattached DataChannel paths', () => {
+      for (const attached of [false, true]) {
+        const epochCap = createEpochTransitionCapability('coord', SESSION_ID);
+        const transportCap = createTransportRegistrationCapability('transport', SESSION_ID);
+        const engine = new LeaderlessSyncEngine({
+          localPeerId: 'requester-peer',
+          sessionId: SESSION_ID,
+          epochCapability: epochCap,
+          transportCapability: transportCap,
+        });
+        engine.transitionEpoch(2, epochCap);
+
+        const adapter = new TrustedTransportAdapter(engine, transportCap);
+        const mockTransport = createMockPeerMesh({
+          localPeerId: 'requester-peer',
+          remotePeerId: 'supplier-peer',
+          initialGeneration: 1,
+        });
+        adapter.bindPeerMesh(mockTransport.mesh);
+
+        let aem: AntiEntropyManager | undefined;
+        if (attached) {
+          aem = new AntiEntropyManager(engine, adapter.createAntiEntropyCallbacks(mockTransport.mesh), {}, clock);
+          adapter.setAntiEntropyManager(aem);
+        }
+
+        const regSpy = vi.spyOn(adapter, 'registerContext');
+        const batchSpy = vi.spyOn(adapter, 'handleInboundRepairBatch');
+
+        const baseValidOp = {
+          ...createStoredOperation('origin-A', 2),
+          membershipEpoch: 2,
+          causalContext: { 'origin-A': 1 },
+        };
+        const reqUuid = 'f3074a9a-f4ef-4b9e-b2d3-18ef557163ef';
+        const badPayloads: Array<unknown> = [
+          null,
+          'not-an-object',
+          [],
+          { requestId: reqUuid, sessionId: SESSION_ID, membershipEpoch: 2 },
+          {
+            requestId: reqUuid,
+            sessionId: 'wrong-session',
+            supplierPeerId: 'supplier-peer',
+            originPeerId: 'origin-A',
+            fromSequence: 2,
+            toSequence: 2,
+            membershipEpoch: 2,
+            operations: [baseValidOp],
+          },
+          {
+            requestId: reqUuid,
+            sessionId: SESSION_ID,
+            supplierPeerId: 'supplier-peer',
+            originPeerId: 'origin-A',
+            fromSequence: 2,
+            toSequence: 2,
+            operations: [baseValidOp],
+          },
+          {
+            requestId: reqUuid,
+            sessionId: SESSION_ID,
+            supplierPeerId: 'supplier-peer',
+            originPeerId: 'origin-A',
+            fromSequence: 2,
+            toSequence: 2,
+            membershipEpoch: 1,
+            operations: [{ ...baseValidOp, membershipEpoch: 1 }],
+          },
+          {
+            requestId: reqUuid,
+            sessionId: SESSION_ID,
+            supplierPeerId: 'supplier-peer',
+            originPeerId: 'origin-A',
+            fromSequence: 2,
+            toSequence: 2,
+            membershipEpoch: 3,
+            operations: [{ ...baseValidOp, membershipEpoch: 3 }],
+          },
+          {
+            requestId: reqUuid,
+            sessionId: SESSION_ID,
+            supplierPeerId: 'supplier-peer',
+            originPeerId: 'origin-A',
+            fromSequence: 2,
+            toSequence: 2,
+            membershipEpoch: 2.5,
+            operations: [baseValidOp],
+          },
+        ];
+
+        for (const [idx, payload] of badPayloads.entries()) {
+          for (const msgType of [MessageType.OPERATION_BATCH, SYNC_MESSAGE_TYPES.OPERATION_BATCH]) {
+            mockTransport.deliverInbound('supplier-peer', {
+              protocolVersion: PROTOCOL_VERSION,
+              messageType: msgType,
+              sessionId: SESSION_ID,
+              senderPeerId: 'supplier-peer',
+              messageId: `bad-inner-${attached ? 'att' : 'unatt'}-${msgType}-${idx}`,
+              membershipEpoch: 2,
+              payload,
+            });
+          }
+        }
+
+        expect(regSpy).not.toHaveBeenCalled();
+        expect(batchSpy).not.toHaveBeenCalled();
+        expect(engine.pendingQueueSize).toBe(0);
+        expect(engine.logSize).toBe(0);
+        expect(engine.replicationFrontier).toEqual({});
+        expect(engine.getState().stateVersion).toBe(0);
+
+        if (!attached) {
+          // Valid epoch-2 batch over unattached DataChannel ingests cleanly via fallback path
+          mockTransport.deliverInbound('supplier-peer', {
+            protocolVersion: PROTOCOL_VERSION,
+            messageType: SYNC_MESSAGE_TYPES.OPERATION_BATCH,
+            sessionId: SESSION_ID,
+            senderPeerId: 'supplier-peer',
+            messageId: 'valid-unattached-ep2',
+            membershipEpoch: 2,
+            payload: {
+              requestId: reqUuid,
+              sessionId: SESSION_ID,
+              supplierPeerId: 'supplier-peer',
+              originPeerId: 'origin-A',
+              fromSequence: 1,
+              toSequence: 1,
+              membershipEpoch: 2,
+              operations: [
+                {
+                  ...createStoredOperation('origin-A', 1),
+                  membershipEpoch: 2,
+                },
+              ],
+            },
+          });
+          expect(regSpy).toHaveBeenCalledTimes(1);
+          expect(batchSpy).toHaveBeenCalledTimes(1);
+          expect(engine.replicationFrontier['origin-A']).toBe(1);
+          expect(engine.logSize).toBe(1);
+        }
+
+        aem?.dispose();
+        engine.dispose();
+      }
     });
   });
 });

@@ -566,6 +566,9 @@ export class RepairSupplierService {
       messageType: 'OPERATION_BATCH',
       sessionId: this.engine.sessionId,
       senderPeerId: this.engine.localPeerId,
+      ...(this.engine.hasExplicitLocalConnectionGeneration?.()
+        ? { connectionGeneration: this.engine.getLocalConnectionGeneration() }
+        : {}),
       messageId: requestId,
       logicalEventId: requestId,
       originPeerId: targetOrigin,

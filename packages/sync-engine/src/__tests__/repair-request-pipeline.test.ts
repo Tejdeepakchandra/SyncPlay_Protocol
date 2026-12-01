@@ -2151,4 +2151,891 @@ describe('Phase 7.4 Milestone M3 — Repair Request Pipeline', () => {
       pipeline.dispose();
     });
   });
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // 9. M3-R6: Bounded Supplier Discovery & Failure-Safe Recovery
+  // ───────────────────────────────────────────────────────────────────────────
+  describe('9. M3-R6 Bounded Supplier Discovery & Failure-Safe Recovery', () => {
+    it('defers exhaustion on staggered supplier digest arrival and converges without false degraded', () => {
+      const pipeline = new RepairRequestPipeline(
+        engine,
+        callbacks,
+        { supplierDiscoveryGraceMs: 5000 },
+        clock,
+      );
+      engine.setPeerGeneration('peer-A', 1);
+      engine.setPeerGeneration('peer-B', 1);
+      pipeline.onPeerConnected('peer-A', 1);
+      pipeline.onPeerConnected('peer-B', 1);
+
+      // peer-A sends digest lacking origin-X while peer-B has not sent digest yet
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-A',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: {},
+        snapshotFrontier: {},
+        historyFingerprints: {},
+      });
+
+      pipeline.addGaps([{ originPeerId: 'origin-X', fromSequence: 1, toSequence: 5 }]);
+
+      // Deferred in bounded AWAITING_SUPPLIER_DISCOVERY, NOT prematurely exhausted
+      expect(pipeline.getStatus().degraded).toBe(false);
+      expect(pipeline.getStatus().pendingGapsCount).toBe(1);
+      expect(callbacks.onHistoryExhausted).not.toHaveBeenCalled();
+      expect(sentRequests.length).toBe(0);
+
+      // Staggered digest from peer-B arrives within grace window
+      clock.advanceTime(1200);
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-B',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 5 },
+        snapshotFrontier: { 'origin-X': 0 },
+        historyFingerprints: { 'origin-X': 'x'.repeat(64) },
+      });
+
+      expect(sentRequests.length).toBe(1);
+      expect(sentRequests[0]!.targetPeerId).toBe('peer-B');
+
+      const supplierCtx = createAuthenticatedSupplierContext(engine, 'peer-B', 1, transportCap);
+      const batch = makeSampleBatch(sentRequests[0]!.request.requestId, 'peer-B', 'origin-X', 1, 5);
+      const decisions = pipeline.handleRepairBatch(batch, supplierCtx);
+      expect(decisions.every((d) => d.accepted)).toBe(true);
+      expect(engine.replicationFrontier['origin-X']).toBe(5);
+      expect(pipeline.getStatus().degraded).toBe(false);
+      expect(callbacks.onHistoryExhausted).not.toHaveBeenCalled();
+
+      pipeline.dispose();
+    });
+
+    it('shares one discovery timer and exhausts at fixed deadline when no supplier provides coverage', () => {
+      const pipeline = new RepairRequestPipeline(
+        engine,
+        callbacks,
+        { supplierDiscoveryGraceMs: 3000 },
+        clock,
+      );
+      engine.setPeerGeneration('peer-B', 1);
+      pipeline.onPeerConnected('peer-B', 1);
+
+      pipeline.addGaps([
+        { originPeerId: 'origin-X', fromSequence: 1, toSequence: 3 },
+        { originPeerId: 'origin-Y', fromSequence: 1, toSequence: 3 },
+      ]);
+
+      // Single shared discovery timer
+      expect(clock.pendingTimersCount).toBe(1);
+      expect(pipeline.getStatus().degraded).toBe(false);
+
+      clock.advanceTime(2999);
+      expect(pipeline.getStatus().degraded).toBe(false);
+      expect(callbacks.onHistoryExhausted).not.toHaveBeenCalled();
+
+      clock.advanceTime(1);
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().degradedReason).toBe('NO_ELIGIBLE_REPAIR_SUPPLIER');
+      expect(pipeline.getStatus().pendingGapsCount).toBe(0);
+      expect(callbacks.onHistoryExhausted).toHaveBeenCalledTimes(2);
+
+      pipeline.dispose();
+    });
+
+    it('preserves fixed discovery deadline across peer churn and reconnect flapping', () => {
+      const pipeline = new RepairRequestPipeline(
+        engine,
+        callbacks,
+        { supplierDiscoveryGraceMs: 4000 },
+        clock,
+      );
+      engine.setPeerGeneration('peer-B', 1);
+      pipeline.onPeerConnected('peer-B', 1);
+
+      // Discovery starts at t = 0 -> fixed deadline at t = 4000
+      pipeline.addGaps([{ originPeerId: 'origin-X', fromSequence: 1, toSequence: 5 }]);
+      expect(pipeline.getStatus().degraded).toBe(false);
+
+      // Churn: another peer connects/disconnects repeatedly before t = 4000
+      clock.advanceTime(1500);
+      engine.setPeerGeneration('peer-C', 1);
+      pipeline.onPeerConnected('peer-C', 1);
+      clock.advanceTime(1000); // t = 2500
+      pipeline.onPeerDisconnected('peer-C');
+      expect(pipeline.getStatus().degraded).toBe(false);
+
+      // Remaining 1500ms takes clock to original fixed deadline t = 4000
+      clock.advanceTime(1499);
+      expect(pipeline.getStatus().degraded).toBe(false);
+      clock.advanceTime(1);
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().degradedReason).toBe('NO_ELIGIBLE_REPAIR_SUPPLIER');
+
+      pipeline.dispose();
+    });
+
+    it('preserves attemptedSuppliers and knowledge on duplicate same-generation CONNECTED notifications', () => {
+      const pipeline = new RepairRequestPipeline(
+        engine,
+        callbacks,
+        { supplierDiscoveryGraceMs: 5000, repairRequestTimeoutMs: 1000, backoffBaseMs: 500 },
+        clock,
+      );
+      engine.setPeerGeneration('peer-S1', 1);
+      engine.setPeerGeneration('peer-S2', 1);
+      pipeline.onPeerConnected('peer-S1', 1);
+      pipeline.onPeerConnected('peer-S2', 1);
+
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-S1',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 5 },
+        snapshotFrontier: { 'origin-X': 0 },
+        historyFingerprints: { 'origin-X': 'a'.repeat(64) },
+      });
+
+      pipeline.addGaps([{ originPeerId: 'origin-X', fromSequence: 1, toSequence: 5 }]);
+      expect(sentRequests.length).toBe(1);
+
+      // peer-S1 times out -> peer-S1 added to attemptedSuppliers
+      clock.advanceTime(1000);
+      clock.advanceTime(500);
+
+      // Duplicate same-generation notifications while connected must NOT clear attemptedSuppliers
+      pipeline.onPeerGenerationChanged('peer-S1', 1, 1);
+      pipeline.onPeerConnected('peer-S1', 1);
+
+      expect(sentRequests.length).toBe(1);
+
+      pipeline.dispose();
+    });
+
+    it('detects actual generation change for untracked attemptedSuppliers history when previousGeneration is provided', () => {
+      const pipeline = new RepairRequestPipeline(engine, callbacks, {}, clock);
+      engine.setPeerGeneration('peer-S1', 1);
+      pipeline.onPeerConnected('peer-S1', 1);
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-S1',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 5 },
+        snapshotFrontier: { 'origin-X': 0 },
+        historyFingerprints: { 'origin-X': 'a'.repeat(64) },
+      });
+
+      pipeline.addGaps([{ originPeerId: 'origin-X', fromSequence: 1, toSequence: 5 }]);
+      expect(sentRequests.length).toBe(1);
+
+      // Timeout moves gap to retry wait; disconnect clears peerKnowledge
+      clock.advanceTime(1500);
+      pipeline.onPeerDisconnected('peer-S1');
+
+      // Simulate pipeline lacking tracked generation for peer-S1 while peer-S1 remains in attemptedSuppliers
+      (pipeline as any).lastKnownPeerGenerations.delete('peer-S1');
+
+      // Duplicate same-generation callback with explicit previousGeneration=1 must NOT clear attemptedSuppliers
+      pipeline.onPeerGenerationChanged('peer-S1', 1, 1);
+      expect(
+        (pipeline as any).pendingGaps[0].attemptedSuppliers.has('peer-S1'),
+      ).toBe(true);
+
+      // Clear tracked gen again to test real gen jump (1 -> 2) with explicit previousGeneration
+      (pipeline as any).lastKnownPeerGenerations.delete('peer-S1');
+      engine.setPeerGeneration('peer-S1', 2);
+      pipeline.onPeerGenerationChanged('peer-S1', 2, 1);
+
+      expect(
+        (pipeline as any).pendingGaps[0]?.attemptedSuppliers.has('peer-S1') ?? false,
+      ).toBe(false);
+
+      // Second idempotent callback at gen=2 with stale previousGeneration=1 does nothing extra
+      pipeline.onPeerGenerationChanged('peer-S1', 2, 1);
+
+      // Still requires fresh gen-2 digest before re-dispatch
+      pipeline.onPeerConnected('peer-S1', 2);
+      clock.advanceTime(1000);
+      expect(sentRequests.length).toBe(1);
+
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-S1',
+        connectionGeneration: 2,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 5 },
+        snapshotFrontier: { 'origin-X': 0 },
+        historyFingerprints: { 'origin-X': 'b'.repeat(64) },
+      });
+
+      expect(sentRequests.length).toBe(2);
+      pipeline.dispose();
+    });
+
+    it('requires fresh digest after genuine same-generation disconnect and reconnect before re-dispatch', () => {
+      const pipeline = new RepairRequestPipeline(
+        engine,
+        callbacks,
+        { repairRequestTimeoutMs: 1000, backoffBaseMs: 200 },
+        clock,
+      );
+      engine.setPeerGeneration('peer-S1', 1);
+      pipeline.onPeerConnected('peer-S1', 1);
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-S1',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 5 },
+        snapshotFrontier: { 'origin-X': 0 },
+        historyFingerprints: { 'origin-X': 'a'.repeat(64) },
+      });
+
+      pipeline.addGaps([{ originPeerId: 'origin-X', fromSequence: 1, toSequence: 5 }]);
+      expect(sentRequests.length).toBe(1);
+
+      // Disconnect purges peerKnowledge and fails over to pending retry queue
+      pipeline.onPeerDisconnected('peer-S1');
+      expect(pipeline.getStatus().degraded).toBe(true); // No remaining connected peers -> exhausted
+
+      // Genuine same-gen reconnect clears attemptedSuppliers on exhausted record,
+      // but MUST NOT dispatch using stale peerKnowledge until a fresh gen-1 digest arrives
+      engine.setPeerGeneration('peer-S1', 1);
+      pipeline.onPeerConnected('peer-S1', 1);
+      expect(sentRequests.length).toBe(1);
+
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-S1',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 5 },
+        snapshotFrontier: { 'origin-X': 0 },
+        historyFingerprints: { 'origin-X': 'a'.repeat(64) },
+      });
+
+      expect(sentRequests.length).toBe(2);
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().recoveryInProgress).toBe(true);
+
+      pipeline.dispose();
+    });
+
+    it('distinguishes dispatch vs failure vs confirmed completion and ignores unrelated digests', () => {
+      const pipeline = new RepairRequestPipeline(
+        engine,
+        callbacks,
+        { maxRetries: 0, repairRequestTimeoutMs: 500, supplierDiscoveryGraceMs: 100 },
+        clock,
+      );
+      engine.setPeerGeneration('peer-S1', 1);
+      pipeline.onPeerConnected('peer-S1', 1);
+
+      // Exhaust [origin-X: 1..5] via discovery expiration
+      pipeline.addGaps([{ originPeerId: 'origin-X', fromSequence: 1, toSequence: 5 }]);
+      clock.advanceTime(100);
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().recoveryInProgress).toBe(false);
+
+      // Unrelated digest from peer-C covering origin-Z must NOT start recovery or clear degraded
+      engine.setPeerGeneration('peer-C', 1);
+      pipeline.onPeerConnected('peer-C', 1);
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-C',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-Z': 5 },
+        snapshotFrontier: { 'origin-Z': 0 },
+        historyFingerprints: { 'origin-Z': 'z'.repeat(64) },
+      });
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().recoveryInProgress).toBe(false);
+      expect(sentRequests.length).toBe(0);
+
+      // Relevant digest from peer-C dispatches request -> degraded STAYS true, recoveryInProgress === true
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-C',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 5 },
+        snapshotFrontier: { 'origin-X': 0 },
+        historyFingerprints: { 'origin-X': 'x'.repeat(64) },
+      });
+      expect(sentRequests.length).toBe(1);
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().recoveryInProgress).toBe(true);
+
+      // Case A: Dispatched recovery fails -> returns to exhausted, recoveryInProgress drops to false, degraded stays true
+      clock.advanceTime(500);
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().recoveryInProgress).toBe(false);
+
+      // Case B: New supplier peer-D recovers and delivers confirmed OPERATION_BATCH
+      engine.setPeerGeneration('peer-D', 1);
+      pipeline.onPeerConnected('peer-D', 1);
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-D',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 5 },
+        snapshotFrontier: { 'origin-X': 0 },
+        historyFingerprints: { 'origin-X': 'x'.repeat(64) },
+      });
+      expect(sentRequests.length).toBe(2);
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().recoveryInProgress).toBe(true);
+
+      const ctxD = createAuthenticatedSupplierContext(engine, 'peer-D', 1, transportCap);
+      const batch = makeSampleBatch(sentRequests[1]!.request.requestId, 'peer-D', 'origin-X', 1, 5);
+      pipeline.handleRepairBatch(batch, ctxD);
+
+      expect(engine.replicationFrontier['origin-X']).toBe(5);
+      expect(pipeline.getStatus().degraded).toBe(false);
+      expect(pipeline.getStatus().degradedReason).toBeUndefined();
+      expect(pipeline.getStatus().recoveryInProgress).toBe(false);
+
+      pipeline.dispose();
+    });
+
+    it('keeps degraded true across partial batch and BUFFERED_PENDING_DEPENDENCY until causal deps resolve', () => {
+      const pipeline = new RepairRequestPipeline(
+        engine,
+        callbacks,
+        { supplierDiscoveryGraceMs: 100 },
+        clock,
+      );
+      engine.setPeerGeneration('peer-S1', 1);
+      pipeline.onPeerConnected('peer-S1', 1);
+
+      pipeline.addGaps([{ originPeerId: 'origin-X', fromSequence: 1, toSequence: 6 }]);
+      clock.advanceTime(100);
+      expect(pipeline.getStatus().degraded).toBe(true);
+
+      // peer-C advertises origin-X: 6 and origin-Y: 2
+      engine.setPeerGeneration('peer-C', 1);
+      pipeline.onPeerConnected('peer-C', 1);
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-C',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 6, 'origin-Y': 2 },
+        snapshotFrontier: { 'origin-X': 0, 'origin-Y': 0 },
+        historyFingerprints: { 'origin-X': 'x'.repeat(64), 'origin-Y': 'y'.repeat(64) },
+      });
+
+      expect(sentRequests.length).toBe(1);
+      const req1 = sentRequests[0]!.request;
+      const ctxC = createAuthenticatedSupplierContext(engine, 'peer-C', 1, transportCap);
+
+      // Partial batch [1..3] leaves [4..6] missing -> must stay degraded & recoveryInProgress
+      const partialBatch = makeSampleBatch(req1.requestId, 'peer-C', 'origin-X', 1, 3);
+      pipeline.handleRepairBatch(partialBatch, ctxC);
+      expect(engine.replicationFrontier['origin-X']).toBe(3);
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().recoveryInProgress).toBe(true);
+
+      // Next request for [4..6] delivers ops 4..6 where op 4 depends on missing origin-Y: 2
+      const req2 = sentRequests.find(
+        (r) => r.request.originPeerId === 'origin-X' && r.request.fromSequence === 4,
+      )!.request;
+      const depBatch: OperationBatchPayload = {
+        requestId: req2.requestId,
+        sessionId: 'test-session-1',
+        supplierPeerId: 'peer-C',
+        originPeerId: 'origin-X',
+        fromSequence: 4,
+        toSequence: 6,
+        membershipEpoch: 1,
+        operations: [
+          makeSampleOp('origin-X', 4, 4, { 'origin-X': 3, 'origin-Y': 2 }),
+          makeSampleOp('origin-X', 5, 5, { 'origin-X': 4 }),
+          makeSampleOp('origin-X', 6, 6, { 'origin-X': 5 }),
+        ],
+      };
+
+      const d2 = pipeline.handleRepairBatch(depBatch, ctxC);
+      expect(d2.every((d) => d.code === 'BUFFERED_PENDING_DEPENDENCY')).toBe(true);
+      expect(engine.replicationFrontier['origin-X']).toBe(3);
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().recoveryInProgress).toBe(true);
+
+      // Fulfill cross-origin dependency origin-Y: 1..2 -> unblocks buffered origin-X: 4..6
+      const reqDepY = sentRequests.find((r) => r.request.originPeerId === 'origin-Y')!.request;
+      const depYBatch = makeSampleBatch(reqDepY.requestId, 'peer-C', 'origin-Y', 1, 2);
+      pipeline.handleRepairBatch(depYBatch, ctxC);
+
+      expect(engine.replicationFrontier['origin-Y']).toBe(2);
+      expect(engine.replicationFrontier['origin-X']).toBe(6);
+      expect(engine.pendingQueueSize).toBe(0);
+      expect(pipeline.getStatus().degraded).toBe(false);
+      expect(pipeline.getStatus().recoveryInProgress).toBe(false);
+
+      pipeline.dispose();
+    });
+
+    it('keeps degraded true until all multiple exhausted origins recover and supports partial digest coverage splitting', () => {
+      const pipeline = new RepairRequestPipeline(
+        engine,
+        callbacks,
+        { supplierDiscoveryGraceMs: 100 },
+        clock,
+      );
+      engine.setPeerGeneration('peer-S1', 1);
+      pipeline.onPeerConnected('peer-S1', 1);
+
+      pipeline.addGaps([
+        { originPeerId: 'origin-X', fromSequence: 1, toSequence: 10 },
+        { originPeerId: 'origin-Y', fromSequence: 1, toSequence: 4 },
+      ]);
+      clock.advanceTime(100);
+      expect(pipeline.getStatus().degraded).toBe(true);
+
+      // peer-C covers full origin-Y [1..4] and partial origin-X [1..6] only
+      engine.setPeerGeneration('peer-C', 1);
+      pipeline.onPeerConnected('peer-C', 1);
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-C',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 6, 'origin-Y': 4 },
+        snapshotFrontier: { 'origin-X': 0, 'origin-Y': 0 },
+        historyFingerprints: { 'origin-X': 'x'.repeat(64), 'origin-Y': 'y'.repeat(64) },
+      });
+
+      const ctxC = createAuthenticatedSupplierContext(engine, 'peer-C', 1, transportCap);
+      const reqXPrefix = sentRequests.find((r) => r.request.originPeerId === 'origin-X')!.request;
+      expect(reqXPrefix.fromSequence).toBe(1);
+      expect(reqXPrefix.toSequence).toBe(6);
+      const reqY = sentRequests.find((r) => r.request.originPeerId === 'origin-Y')!.request;
+
+      pipeline.handleRepairBatch(makeSampleBatch(reqY.requestId, 'peer-C', 'origin-Y', 1, 4), ctxC);
+      pipeline.handleRepairBatch(
+        makeSampleBatch(reqXPrefix.requestId, 'peer-C', 'origin-X', 1, 6),
+        ctxC,
+      );
+
+      // Tail [origin-X: 7..10] MUST remain exhausted so degraded stays true
+      expect(engine.replicationFrontier['origin-Y']).toBe(4);
+      expect(engine.replicationFrontier['origin-X']).toBe(6);
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().recoveryInProgress).toBe(false);
+
+      // peer-D covers remaining tail [7..10]
+      engine.setPeerGeneration('peer-D', 1);
+      pipeline.onPeerConnected('peer-D', 1);
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-D',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 10 },
+        snapshotFrontier: { 'origin-X': 0 },
+        historyFingerprints: { 'origin-X': 'x'.repeat(64) },
+      });
+
+      const ctxD = createAuthenticatedSupplierContext(engine, 'peer-D', 1, transportCap);
+      const reqXTail = sentRequests.find(
+        (r) => r.targetPeerId === 'peer-D' && r.request.originPeerId === 'origin-X',
+      )!.request;
+      expect(reqXTail.fromSequence).toBe(7);
+      expect(reqXTail.toSequence).toBe(10);
+
+      pipeline.handleRepairBatch(
+        makeSampleBatch(reqXTail.requestId, 'peer-D', 'origin-X', 7, 10),
+        ctxD,
+      );
+      expect(engine.replicationFrontier['origin-X']).toBe(10);
+      expect(pipeline.getStatus().degraded).toBe(false);
+      expect(pipeline.getStatus().recoveryInProgress).toBe(false);
+
+      pipeline.dispose();
+    });
+
+    it('preserves exhausted ranges and degraded across full capacity block, partial chunk capacity split, and full-queue dedup', () => {
+      // Case A: Full capacity block (maxPendingGaps = 2 already full)
+      const pipelineA = new RepairRequestPipeline(
+        engine,
+        callbacks,
+        { maxPendingGaps: 2, supplierDiscoveryGraceMs: 100 },
+        clock,
+      );
+      engine.setPeerGeneration('peer-S1', 1);
+      pipelineA.onPeerConnected('peer-S1', 1);
+
+      pipelineA.addGaps([{ originPeerId: 'origin-X', fromSequence: 1, toSequence: 5 }]);
+      clock.advanceTime(100);
+      expect(pipelineA.getStatus().degraded).toBe(true);
+
+      // Fill queue capacity with 2 awaiting-discovery gaps
+      pipelineA.addGaps([
+        { originPeerId: 'origin-A', fromSequence: 1, toSequence: 2 },
+        { originPeerId: 'origin-B', fromSequence: 1, toSequence: 2 },
+      ]);
+      expect(pipelineA.getStatus().pendingGapsCount).toBe(2);
+
+      // Covering digest cannot push due to full queue -> exhausted [1..5] preserved, degraded stays true
+      engine.setPeerGeneration('peer-C', 1);
+      pipelineA.onPeerConnected('peer-C', 1);
+      pipelineA.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-C',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 5, 'origin-A': 2, 'origin-B': 2 },
+        snapshotFrontier: { 'origin-X': 0, 'origin-A': 0, 'origin-B': 0 },
+        historyFingerprints: {},
+      });
+      expect(pipelineA.getStatus().degraded).toBe(true);
+
+      // After freeing slots, subsequent covering digest recovers origin-X [1..5]
+      const ctxC = createAuthenticatedSupplierContext(engine, 'peer-C', 1, transportCap);
+      for (const req of sentRequests) {
+        pipelineA.handleRepairBatch(
+          makeSampleBatch(
+            req.request.requestId,
+            'peer-C',
+            req.request.originPeerId,
+            req.request.fromSequence,
+            req.request.toSequence,
+          ),
+          ctxC,
+        );
+      }
+      pipelineA.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-C',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-X': 5 },
+        snapshotFrontier: { 'origin-X': 0 },
+        historyFingerprints: {},
+      });
+      const recoveryReqA = sentRequests[sentRequests.length - 1]!.request;
+      expect(recoveryReqA.originPeerId).toBe('origin-X');
+      pipelineA.handleRepairBatch(
+        makeSampleBatch(recoveryReqA.requestId, 'peer-C', 'origin-X', 1, 5),
+        ctxC,
+      );
+      expect(pipelineA.getStatus().degraded).toBe(false);
+      pipelineA.dispose();
+
+      // Case B: Partial chunk split under maxPendingGaps = 1 + Full-queue deduplication
+      sentRequests.length = 0;
+      const engineB = new LeaderlessSyncEngine({
+        sessionId: 'test-session-1',
+        localPeerId: 'peer-local',
+        initialClock: 0,
+        clock,
+        epochCapability: epochCap,
+        transportCapability: transportCap,
+      });
+      const pipelineB = new RepairRequestPipeline(
+        engineB,
+        callbacks,
+        { maxPendingGaps: 1, supplierDiscoveryGraceMs: 100 },
+        clock,
+      );
+      engineB.setPeerGeneration('peer-S1', 1);
+      pipelineB.onPeerConnected('peer-S1', 1);
+
+      pipelineB.addGaps([{ originPeerId: 'origin-Big', fromSequence: 1, toSequence: 40 }]);
+      // chunk 1 [1..32] fits, chunk 2 [33..40] spills directly into exhaustedGaps
+      expect(pipelineB.getStatus().pendingGapsCount).toBe(1);
+      expect(pipelineB.getStatus().degraded).toBe(true);
+      clock.advanceTime(100);
+
+      // Re-record peer-C covering 1..40: [1..32] pushes (capacity 1), [33..40] stays in exhaustedGaps
+      engineB.setPeerGeneration('peer-C', 1);
+      pipelineB.onPeerConnected('peer-C', 1);
+      pipelineB.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-C',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-Big': 40 },
+        snapshotFrontier: { 'origin-Big': 0 },
+        historyFingerprints: {},
+      });
+      expect(sentRequests.length).toBe(1);
+      expect(sentRequests[0]!.request.fromSequence).toBe(1);
+      expect(sentRequests[0]!.request.toSequence).toBe(32);
+      expect(pipelineB.getStatus().degraded).toBe(true);
+      expect(pipelineB.getStatus().recoveryInProgress).toBe(true);
+
+      // Dedup while queue at capacity: also verify enclosing queue entry doesn't fail
+      const ctxC_B = createAuthenticatedSupplierContext(engineB, 'peer-C', 1, transportCap);
+      pipelineB.handleRepairBatch(
+        makeSampleBatch(sentRequests[0]!.request.requestId, 'peer-C', 'origin-Big', 1, 32),
+        ctxC_B,
+      );
+      // [33..40] still exhausted -> degraded remains true until [33..40] also recovers
+      expect(pipelineB.getStatus().degraded).toBe(true);
+
+      pipelineB.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-C',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-Big': 40 },
+        snapshotFrontier: { 'origin-Big': 0 },
+        historyFingerprints: {},
+      });
+      expect(sentRequests.length).toBe(2);
+      expect(sentRequests[1]!.request.fromSequence).toBe(33);
+      expect(sentRequests[1]!.request.toSequence).toBe(40);
+      pipelineB.handleRepairBatch(
+        makeSampleBatch(sentRequests[1]!.request.requestId, 'peer-C', 'origin-Big', 33, 40),
+        ctxC_B,
+      );
+      expect(engineB.replicationFrontier['origin-Big']).toBe(40);
+      expect(pipelineB.getStatus().degraded).toBe(false);
+      pipelineB.dispose();
+
+      // Case B2: Explicit dedup when queue is already full (maxPendingGaps = 1)
+      const engineD = new LeaderlessSyncEngine({
+        sessionId: 'test-session-1',
+        localPeerId: 'peer-local',
+        initialClock: 0,
+        clock,
+        epochCapability: epochCap,
+        transportCapability: transportCap,
+      });
+      const pipelineD = new RepairRequestPipeline(
+        engineD,
+        callbacks,
+        { maxPendingGaps: 1, supplierDiscoveryGraceMs: 100 },
+        clock,
+      );
+      engineD.setPeerGeneration('peer-S1', 1);
+      pipelineD.onPeerConnected('peer-S1', 1);
+      (pipelineD as any).pendingGaps.push({
+        originPeerId: 'origin-Z',
+        fromSequence: 1,
+        toSequence: 5,
+        retryCount: 0,
+        attemptedSuppliers: new Set<string>(),
+        awaitingDiscovery: true,
+        discoveryAttempted: true,
+        discoveryDeadlineAt: clock.now() + 5000,
+      });
+      (pipelineD as any).recordExhaustedRange(
+        'origin-Z',
+        1,
+        5,
+        new Set<string>(),
+        'NO_ELIGIBLE_REPAIR_SUPPLIER',
+        0,
+      );
+      (pipelineD as any).degraded = true;
+
+      engineD.setPeerGeneration('peer-C', 1);
+      pipelineD.onPeerConnected('peer-C', 1);
+      // Should deduplicate onto existing pending task without hitting capacity limit
+      expect(() =>
+        pipelineD.recordPeerDigestKnowledge({
+          formatVersion: 2,
+          sessionId: 'test-session-1',
+          senderPeerId: 'peer-C',
+          connectionGeneration: 1,
+          membershipEpoch: 1,
+          replicationVector: { 'origin-Z': 5 },
+          snapshotFrontier: { 'origin-Z': 0 },
+          historyFingerprints: {},
+        }),
+      ).not.toThrow();
+      expect((pipelineD as any).exhaustedGaps.size).toBe(0);
+      expect(pipelineD.getStatus().degraded).toBe(true);
+      pipelineD.dispose();
+    });
+
+    it('rolls back newly pushed tasks and restores flags on exception without losing exhausted ranges or clearing degraded', () => {
+      const pipeline = new RepairRequestPipeline(
+        engine,
+        callbacks,
+        { supplierDiscoveryGraceMs: 100 },
+        clock,
+      );
+      engine.setPeerGeneration('peer-S1', 1);
+      pipeline.onPeerConnected('peer-S1', 1);
+
+      pipeline.addGaps([{ originPeerId: 'origin-Roll', fromSequence: 1, toSequence: 40 }]);
+      clock.advanceTime(100);
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().pendingGapsCount).toBe(0);
+
+      // Simulate pre-existing non-recovery in-flight request overlapping [1..10]
+      (pipeline as any).inFlightRequests.set('pre-existing-req', {
+        requestId: 'pre-existing-req',
+        sessionId: 'test-session-1',
+        supplierPeerId: 'peer-S1',
+        supplierConnectionGeneration: 1,
+        originPeerId: 'origin-Roll',
+        fromSequence: 1,
+        toSequence: 10,
+        membershipEpoch: 1,
+        sentAtMonotonic: 0,
+        timerId: 9999,
+        retryCount: 0,
+        attemptedSuppliers: new Set<string>(),
+      });
+
+      let pushCount = 0;
+      const origPush = (pipeline as any).pushPendingGapTask.bind(pipeline);
+      vi.spyOn(pipeline as any, 'pushPendingGapTask').mockImplementation((task: any) => {
+        pushCount++;
+        if (pushCount === 2) {
+          throw new Error('Injected queue push failure on 2nd slice');
+        }
+        return origPush(task);
+      });
+
+      engine.setPeerGeneration('peer-C', 1);
+      pipeline.onPeerConnected('peer-C', 1);
+
+      // Must NOT silently swallow failure
+      expect(() =>
+        pipeline.recordPeerDigestKnowledge({
+          formatVersion: 2,
+          sessionId: 'test-session-1',
+          senderPeerId: 'peer-C',
+          connectionGeneration: 1,
+          membershipEpoch: 1,
+          replicationVector: { 'origin-Roll': 40 },
+          snapshotFrontier: { 'origin-Roll': 0 },
+          historyFingerprints: {},
+        }),
+      ).toThrow('Injected queue push failure on 2nd slice');
+
+      // 1. Newly inserted chunk rolled back cleanly
+      expect(pipeline.getStatus().pendingGapsCount).toBe(0);
+      // 2. Modified existing in-flight recovery flag restored cleanly
+      expect((pipeline as any).inFlightRequests.get('pre-existing-req').isRecoveryTask).toBeUndefined();
+      // 3. Original exhausted range [1..40] preserved intact
+      const remaining = (pipeline as any).exhaustedGaps.get('origin-Roll');
+      expect(remaining).toHaveLength(1);
+      expect(remaining[0].fromSequence).toBe(1);
+      expect(remaining[0].toSequence).toBe(40);
+      // 4. Degraded preserved
+      expect(pipeline.getStatus().degraded).toBe(true);
+
+      pipeline.dispose();
+    });
+
+    it('keeps permanent integrity degradation permanently locked across valid digests and late timers', () => {
+      const pipeline = new RepairRequestPipeline(
+        engine,
+        callbacks,
+        { supplierDiscoveryGraceMs: 200 },
+        clock,
+      );
+      engine.setPeerGeneration('peer-S1', 1);
+      pipeline.onPeerConnected('peer-S1', 1);
+
+      // Seed local seq 1 for origin-Lock
+      const ctxS1 = createAuthenticatedSupplierContext(engine, 'peer-S1', 1, transportCap);
+      engine.ingestRepairBatch(makeSampleBatch(generateUUIDv4(), 'peer-S1', 'origin-Lock', 1, 1), ctxS1);
+
+      // Trigger discovery gap alongside conflict batch
+      pipeline.addGaps([{ originPeerId: 'origin-Other', fromSequence: 1, toSequence: 2 }]);
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-S1',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-Lock': 5 },
+        snapshotFrontier: { 'origin-Lock': 0 },
+        historyFingerprints: {},
+      });
+
+      // Inject sequence collision via handleRepairBatch
+      (pipeline as any).inFlightRequests.set('conflict-req', {
+        requestId: 'conflict-req',
+        sessionId: 'test-session-1',
+        supplierPeerId: 'peer-S1',
+        supplierConnectionGeneration: 1,
+        originPeerId: 'origin-Lock',
+        fromSequence: 1,
+        toSequence: 1,
+        membershipEpoch: 1,
+        sentAtMonotonic: 0,
+        timerId: 1,
+        retryCount: 0,
+        attemptedSuppliers: new Set<string>(),
+      });
+      const forgedOp = {
+        ...makeSampleOp('origin-Lock', 1, 99),
+        logicalEventId: 'colliding-event-id',
+      };
+      pipeline.handleRepairBatch(
+        {
+          requestId: 'conflict-req',
+          sessionId: 'test-session-1',
+          supplierPeerId: 'peer-S1',
+          originPeerId: 'origin-Lock',
+          fromSequence: 1,
+          toSequence: 1,
+          membershipEpoch: 1,
+          operations: [forgedOp],
+        },
+        ctxS1,
+      );
+
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().degradedReason).toBe('REJECTED_SEQUENCE_CONFLICT');
+      expect(pipeline.getStatus().recoveryInProgress).toBe(false);
+
+      // Valid digest and recovery of origin-Other plus late discovery timer must NEVER clear permanent lock
+      engine.setPeerGeneration('peer-C', 1);
+      pipeline.onPeerConnected('peer-C', 1);
+      pipeline.recordPeerDigestKnowledge({
+        formatVersion: 2,
+        sessionId: 'test-session-1',
+        senderPeerId: 'peer-C',
+        connectionGeneration: 1,
+        membershipEpoch: 1,
+        replicationVector: { 'origin-Other': 2, 'origin-Lock': 5 },
+        snapshotFrontier: {},
+        historyFingerprints: {},
+      });
+      const reqOther = sentRequests.find((r) => r.request.originPeerId === 'origin-Other')?.request;
+      if (reqOther) {
+        const ctxC = createAuthenticatedSupplierContext(engine, 'peer-C', 1, transportCap);
+        pipeline.handleRepairBatch(makeSampleBatch(reqOther.requestId, 'peer-C', 'origin-Other', 1, 2), ctxC);
+      }
+      clock.advanceTime(500);
+
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().degradedReason).toBe('REJECTED_SEQUENCE_CONFLICT');
+      expect(pipeline.getStatus().recoveryInProgress).toBe(false);
+
+      pipeline.dispose();
+    });
+  });
 });

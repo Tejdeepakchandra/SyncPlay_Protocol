@@ -1,8 +1,9 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { MessageType } from '@syncplay/protocol';
 import type { StateSnapshotPayload } from '@syncplay/protocol';
 import { BaselineSyncEngine } from '../baseline-sync-engine.js';
-import type { EngineSnapshotData } from '../snapshot.js';
+import { LeaderlessSyncEngine } from '../engine/leaderless-sync-engine.js';
+import { validateSnapshotPayloadV2, type EngineSnapshotData } from '../snapshot.js';
 
 describe('BaselineSyncEngine — Snapshot Export & Import', () => {
   it('exportSnapshot never includes local monotonic timestamp and respects protocol schema', () => {
@@ -169,5 +170,73 @@ describe('BaselineSyncEngine — Snapshot Export & Import', () => {
     const decision = engine.importSnapshot(snapshot);
     expect(decision.accepted).toBe(false);
     expect(decision.code).toBe('REJECTED_DISPOSED');
+  });
+
+  describe('Non-HTTPS crypto.randomUUID fallback', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('exports V1 and V2 snapshots cleanly when crypto.randomUUID is unavailable (getRandomValues-only HTTP context)', () => {
+      const originalCrypto = globalThis.crypto;
+      vi.stubGlobal('crypto', {
+        getRandomValues: originalCrypto.getRandomValues.bind(originalCrypto),
+      });
+
+      const baseline = new BaselineSyncEngine({
+        sessionId: 'room-http-lan',
+        localPeerId: 'peer-a',
+        clock: { now: () => 1000 },
+      });
+      const v1 = baseline.exportSnapshot();
+      expect(v1.snapshotId.startsWith('snap-')).toBe(true);
+      expect(v1.snapshotId.length).toBe(41);
+
+      const leaderless = new LeaderlessSyncEngine({
+        sessionId: 'room-http-lan',
+        localPeerId: 'peer-a',
+        clock: { now: () => 1000 },
+      });
+      leaderless.receiveLocalForOutbound({
+        origin: 'local',
+        localTimestamp: 1000,
+        message: {
+          protocolVersion: 1,
+          messageType: MessageType.PLAY,
+          sessionId: 'room-http-lan',
+          senderPeerId: 'peer-a',
+          messageId: 'msg-1',
+          logicalEventId: 'evt-1',
+          payload: { targetPositionMs: 2500 },
+        },
+      });
+
+      const v2 = leaderless.exportSnapshotV2();
+      expect(v2.snapshotId.startsWith('snap-')).toBe(true);
+      expect(validateSnapshotPayloadV2(v2, 'room-http-lan').sha256Digest).toBe(v2.sha256Digest);
+    });
+
+    it('exports V1 and V2 snapshots cleanly when globalThis.crypto is completely unavailable', () => {
+      vi.stubGlobal('crypto', undefined);
+
+      const baseline = new BaselineSyncEngine({
+        sessionId: 'room-no-crypto',
+        localPeerId: 'peer-a',
+        clock: { now: () => 1000 },
+      });
+      const v1 = baseline.exportSnapshot();
+      expect(v1.snapshotId.startsWith('snap-')).toBe(true);
+
+      const leaderless = new LeaderlessSyncEngine({
+        sessionId: 'room-no-crypto',
+        localPeerId: 'peer-a',
+        clock: { now: () => 1000 },
+      });
+      const leaderlessV1 = leaderless.exportSnapshot();
+      const v2 = leaderless.exportSnapshotV2();
+      expect(leaderlessV1.snapshotId.startsWith('snap-')).toBe(true);
+      expect(v2.snapshotId.startsWith('snap-')).toBe(true);
+      expect(v1.snapshotId).not.toBe(v2.snapshotId);
+    });
   });
 });

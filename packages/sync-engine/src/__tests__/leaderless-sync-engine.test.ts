@@ -11,8 +11,15 @@
  * - Listener exception isolation
  */
 
-import { describe, it, expect, beforeEach } from 'vitest';
-import { LeaderlessSyncEngine } from '../engine/leaderless-sync-engine.js';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import {
+  LeaderlessSyncEngine,
+  createEpochTransitionCapability,
+  createTransportRegistrationCapability,
+  createAuthenticatedSupplierContext,
+} from '../engine/leaderless-sync-engine.js';
+import type { OperationOutcomeObservation } from '../types.js';
+import { RepairRequestPipeline } from '../replication/repair-request-pipeline.js';
 import { SyncEngineError } from '../errors.js';
 import { PROTOCOL_VERSION, type StateSnapshotPayloadV2 } from '@syncplay/protocol';
 import type { AnyControlSyncEvent } from '@syncplay/control-events';
@@ -398,6 +405,795 @@ describe('LeaderlessSyncEngine', () => {
       engine.receive(makeLocalEvent('loc-2', 'PAUSE', {}));
       expect(engine.logicalClock).toBe(2);
       expect(engine.localFrontier['peer-local']).toBe(2);
+    });
+  });
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Phase 7.5 M3.1 (M3-R3): Engine-Owned Operation Outcome Observation
+  // ───────────────────────────────────────────────────────────────────────────
+  describe('M3-R3: Engine-Owned onOperationOutcome Observation', () => {
+    it('emits frozen BATCH-level rejections with authentic or undefined senderPeerId and no fabricated op metadata', () => {
+      const cap = createTransportRegistrationCapability('t-1', 'session-001');
+      const authEngine = new LeaderlessSyncEngine({
+        sessionId: 'session-001',
+        localPeerId: 'peer-local',
+        clock: { now: () => 1000 },
+        transportCapability: cap,
+      });
+      authEngine.authorizePeerGeneration('peer-supplier', 2);
+
+      const observations: Readonly<OperationOutcomeObservation>[] = [];
+      const decisions: unknown[] = [];
+      authEngine.onOperationOutcome((obs) => observations.push(obs));
+      authEngine.onDecision((e, d) => decisions.push({ e, d }));
+
+      // 1. Unauthenticated context -> senderPeerId MUST be undefined
+      authEngine.ingestRepairBatch(
+        {
+          requestId: 'req-unauth',
+          sessionId: 'session-001',
+          supplierPeerId: 'spoofed-peer',
+          originPeerId: 'peer-origin',
+          fromSequence: 1,
+          toSequence: 1,
+          membershipEpoch: 1,
+          operations: [],
+        },
+        { supplierPeerId: 'spoofed-peer', connectionGeneration: 1 } as any,
+      );
+
+      expect(observations).toHaveLength(1);
+      const unauth = observations[0]!;
+      expect(Object.isFrozen(unauth)).toBe(true);
+      expect(Object.isFrozen(unauth.decision)).toBe(true);
+      expect(unauth.scope).toBe('BATCH');
+      expect(unauth.source).toBe('REPAIR_BATCH');
+      expect(unauth.requestId).toBe('req-unauth');
+      expect(unauth.originPeerId).toBe('peer-origin');
+      expect(unauth.senderPeerId).toBeUndefined();
+      expect(unauth.logicalEventId).toBeUndefined();
+      expect(unauth.messageType).toBeUndefined();
+      expect(unauth.logicalTimestamp).toBeUndefined();
+      expect(unauth.originSequenceNumber).toBeUndefined();
+
+      // 2. Authenticated stale context (gen 1 < active 2) -> authentic senderPeerId, no fabricated op metadata
+      const staleCtx = createAuthenticatedSupplierContext(authEngine, 'peer-supplier', 1, cap);
+      authEngine.ingestRepairBatch(
+        {
+          requestId: 'req-stale',
+          sessionId: 'session-001',
+          supplierPeerId: 'peer-supplier',
+          originPeerId: 'peer-origin',
+          fromSequence: 1,
+          toSequence: 1,
+          membershipEpoch: 1,
+          operations: [],
+        },
+        staleCtx,
+      );
+
+      expect(observations).toHaveLength(2);
+      const stale = observations[1]!;
+      expect(stale.scope).toBe('BATCH');
+      expect(stale.source).toBe('REPAIR_BATCH');
+      expect(stale.senderPeerId).toBe('peer-supplier');
+      expect(stale.decision.code).toBe('REJECTED_INVALID');
+      expect(stale.logicalEventId).toBeUndefined();
+      expect(stale.messageType).toBeUndefined();
+      expect(stale.logicalTimestamp).toBeUndefined();
+      expect(stale.originSequenceNumber).toBeUndefined();
+      expect(decisions).toHaveLength(0);
+
+      authEngine.dispose();
+    });
+
+    it('emits per-operation outcomes without synthetic onDecision across applied, duplicate, buffered, compacted, and conflict paths', () => {
+      const cap = createTransportRegistrationCapability('t-1', 'session-001');
+      const authEngine = new LeaderlessSyncEngine({
+        sessionId: 'session-001',
+        localPeerId: 'peer-local',
+        clock: { now: () => 1000 },
+        transportCapability: cap,
+      });
+      authEngine.authorizePeerGeneration('peer-supplier', 1);
+
+      const observations: Readonly<OperationOutcomeObservation>[] = [];
+      const decisions: Array<{ id: string | undefined; code: string }> = [];
+      authEngine.onOperationOutcome((obs) => observations.push(obs));
+      authEngine.onDecision((e, d) =>
+        decisions.push({ id: e?.message?.logicalEventId, code: d.code }),
+      );
+
+      // Normal remote live event still emits onDecision and NOT onOperationOutcome
+      authEngine.receive(makeRemoteEvent('live-1', 'peer-A', 'PLAY', {}, 1, 1, {}));
+      expect(decisions).toHaveLength(1);
+      expect(observations).toHaveLength(0);
+
+      const ctx = createAuthenticatedSupplierContext(authEngine, 'peer-supplier', 1, cap);
+
+      // Repair batch with duplicate of live-1, new applied op peer-B:1, and buffered peer-B:3
+      authEngine.ingestRepairBatch(
+        {
+          requestId: 'req-ops-1',
+          sessionId: 'session-001',
+          supplierPeerId: 'peer-supplier',
+          originPeerId: '',
+          fromSequence: 1,
+          toSequence: 3,
+          membershipEpoch: 1,
+          operations: [
+            {
+              logicalEventId: 'live-1',
+              originPeerId: 'peer-A',
+              membershipEpoch: 1,
+              messageType: 'PLAY',
+              logicalTimestamp: 1,
+              originSequenceNumber: 1,
+              causalContext: {},
+              payload: {},
+            },
+            {
+              logicalEventId: 'b-1',
+              originPeerId: 'peer-B',
+              membershipEpoch: 1,
+              messageType: 'PAUSE',
+              logicalTimestamp: 1,
+              originSequenceNumber: 1,
+              causalContext: {},
+              payload: {},
+            },
+            {
+              logicalEventId: 'b-3',
+              originPeerId: 'peer-B',
+              membershipEpoch: 1,
+              messageType: 'SEEK',
+              logicalTimestamp: 3,
+              originSequenceNumber: 3,
+              causalContext: { 'peer-B': 2 },
+              payload: { targetPositionMs: 2500 },
+            },
+          ],
+        },
+        ctx,
+      );
+
+      // ZERO synthetic onDecision emissions during repair batch!
+      expect(decisions).toHaveLength(1);
+      expect(observations.map((o) => o.decision.code)).toEqual([
+        'IGNORED_DUPLICATE',
+        'APPLIED',
+        'BUFFERED_PENDING_DEPENDENCY',
+      ]);
+      expect(observations[1]!.logicalEventId).toBe('b-1');
+      expect(observations[1]!.messageType).toBe('PAUSE');
+      expect(observations[1]!.senderPeerId).toBe('peer-supplier');
+      expect(observations[2]!.logicalEventId).toBe('b-3');
+
+      // Delivering missing peer-B:2 via repair batch emits REPAIR_BATCH for b-2 and PENDING_DRAIN for b-3
+      authEngine.ingestRepairBatch(
+        {
+          requestId: 'req-ops-2',
+          sessionId: 'session-001',
+          supplierPeerId: 'peer-supplier',
+          originPeerId: 'peer-B',
+          fromSequence: 2,
+          toSequence: 2,
+          membershipEpoch: 1,
+          operations: [
+            {
+              logicalEventId: 'b-2',
+              originPeerId: 'peer-B',
+              membershipEpoch: 1,
+              messageType: 'PLAY',
+              logicalTimestamp: 2,
+              originSequenceNumber: 2,
+              causalContext: { 'peer-B': 1 },
+              payload: {},
+            },
+          ],
+        },
+        ctx,
+      );
+
+      expect(decisions).toHaveLength(1);
+      expect(observations).toHaveLength(5);
+      expect(observations[3]!.source).toBe('REPAIR_BATCH');
+      expect(observations[3]!.logicalEventId).toBe('b-2');
+      expect(observations[3]!.decision.code).toBe('APPLIED');
+
+      expect(observations[4]!.scope).toBe('OPERATION');
+      expect(observations[4]!.source).toBe('PENDING_DRAIN');
+      expect(observations[4]!.logicalEventId).toBe('b-3');
+      expect(observations[4]!.requestId).toBeUndefined();
+      expect(observations[4]!.decision.code).toBe('APPLIED');
+
+      // Already-compacted check emits IGNORED_ALREADY_COMPACTED without synthetic onDecision
+      authEngine.importSnapshotV2(
+        makeSnapshotV2('snap-c', { 'peer-C': 3 }, 10, { 'peer-C': 3 }),
+      );
+      authEngine.ingestRepairBatch(
+        {
+          requestId: 'req-compacted',
+          sessionId: 'session-001',
+          supplierPeerId: 'peer-supplier',
+          originPeerId: 'peer-C',
+          fromSequence: 3,
+          toSequence: 3,
+          membershipEpoch: 1,
+          operations: [
+            {
+              logicalEventId: 'c-3',
+              originPeerId: 'peer-C',
+              membershipEpoch: 1,
+              messageType: 'PLAY',
+              logicalTimestamp: 3,
+              originSequenceNumber: 3,
+              causalContext: {},
+              payload: {},
+            },
+          ],
+        },
+        ctx,
+      );
+      expect(decisions).toHaveLength(1);
+      expect(observations[5]!.decision.code).toBe('IGNORED_ALREADY_COMPACTED');
+      expect(observations[5]!.source).toBe('REPAIR_BATCH');
+
+      authEngine.dispose();
+    });
+
+    it('emits only a single reorderedReplay observation without duplicating existing log ops and isolates listener exceptions', () => {
+      const cap = createTransportRegistrationCapability('t-1', 'session-001');
+      const authEngine = new LeaderlessSyncEngine({
+        sessionId: 'session-001',
+        localPeerId: 'peer-local',
+        clock: { now: () => 1000 },
+        transportCapability: cap,
+      });
+      authEngine.authorizePeerGeneration('peer-supplier', 1);
+
+      // Existing operations in log at Lamport L=1 and L=2
+      authEngine.receive(makeRemoteEvent('a-1', 'peer-A', 'PLAY', {}, 1, 1, {}));
+      authEngine.receive(
+        makeRemoteEvent('a-2', 'peer-A', 'SEEK', { targetPositionMs: 9000 }, 2, 2, {
+          'peer-A': 1,
+        }),
+      );
+
+      const throwingListener = vi.fn(() => {
+        throw new Error('Observer crash');
+      });
+      const goodObservations: Readonly<OperationOutcomeObservation>[] = [];
+      authEngine.onOperationOutcome(throwingListener);
+      authEngine.onOperationOutcome((obs) => goodObservations.push(obs));
+
+      // Reorder repair insert from peer-Z at L=1 (strictly before a-2 L=5)
+      const ctx = createAuthenticatedSupplierContext(authEngine, 'peer-supplier', 1, cap);
+      authEngine.ingestRepairBatch(
+        {
+          requestId: 'req-reorder',
+          sessionId: 'session-001',
+          supplierPeerId: 'peer-supplier',
+          originPeerId: 'peer-Z',
+          fromSequence: 1,
+          toSequence: 1,
+          membershipEpoch: 1,
+          operations: [
+            {
+              logicalEventId: 'z-1',
+              originPeerId: 'peer-Z',
+              membershipEpoch: 1,
+              messageType: 'PAUSE',
+              logicalTimestamp: 1,
+              originSequenceNumber: 1,
+              causalContext: {},
+              payload: {},
+            },
+          ],
+        },
+        ctx,
+      );
+
+      // Only 1 observation for z-1 (existing a-1 and a-2 were NOT re-emitted!)
+      expect(throwingListener).toHaveBeenCalledTimes(1);
+      expect(goodObservations).toHaveLength(1);
+      expect(goodObservations[0]!.logicalEventId).toBe('z-1');
+      expect(goodObservations[0]!.reorderedReplay).toBe(true);
+      expect(authEngine.getStats().listenerErrorCount).toBe(1);
+
+      authEngine.dispose();
+    });
+
+    it('defers observations when recoveryActive is true and flushes sequentially, plus locks pipeline on conflict', () => {
+      const cap = createTransportRegistrationCapability('t-1', 'session-001');
+      const authEngine = new LeaderlessSyncEngine({
+        sessionId: 'session-001',
+        localPeerId: 'peer-local',
+        clock: { now: () => 1000 },
+        transportCapability: cap,
+      });
+      authEngine.authorizePeerGeneration('peer-supplier', 1);
+
+      const pipeline = new RepairRequestPipeline(authEngine, { onBroadcastDigest: vi.fn() });
+      const obsList: Readonly<OperationOutcomeObservation>[] = [];
+      authEngine.onOperationOutcome((obs) => obsList.push(obs));
+
+      const ctx = createAuthenticatedSupplierContext(authEngine, 'peer-supplier', 1, cap);
+
+      authEngine.setRecoveryMode(true);
+      authEngine.ingestRepairBatch(
+        {
+          requestId: 'req-rec-mode',
+          sessionId: 'session-001',
+          supplierPeerId: 'peer-supplier',
+          originPeerId: 'peer-A',
+          fromSequence: 1,
+          toSequence: 1,
+          membershipEpoch: 1,
+          operations: [
+            {
+              logicalEventId: 'a-1',
+              originPeerId: 'peer-A',
+              membershipEpoch: 1,
+              messageType: 'PLAY',
+              logicalTimestamp: 1,
+              originSequenceNumber: 1,
+              causalContext: {},
+              payload: {},
+            },
+          ],
+        },
+        ctx,
+      );
+
+      // Deferred while recoveryActive === true
+      expect(obsList).toHaveLength(0);
+      authEngine.flushDeferredNotifications();
+      expect(obsList).toHaveLength(1);
+      expect(obsList[0]!.logicalEventId).toBe('a-1');
+      authEngine.setRecoveryMode(false);
+
+      // Trigger identity conflict through engine.ingestRepairBatch directly -> locks pipeline permanentDegraded
+      authEngine.ingestRepairBatch(
+        {
+          requestId: 'req-conflict',
+          sessionId: 'session-001',
+          supplierPeerId: 'peer-supplier',
+          originPeerId: 'peer-A',
+          fromSequence: 1,
+          toSequence: 1,
+          membershipEpoch: 1,
+          operations: [
+            {
+              logicalEventId: 'a-1',
+              originPeerId: 'peer-A',
+              membershipEpoch: 1,
+              messageType: 'SEEK',
+              logicalTimestamp: 1,
+              originSequenceNumber: 1,
+              causalContext: {},
+              payload: { targetPositionMs: 777 },
+            },
+          ],
+        },
+        ctx,
+      );
+
+      expect(obsList).toHaveLength(2);
+      expect(obsList[1]!.decision.code).toBe('REJECTED_IDENTITY_CONFLICT');
+      expect(pipeline.getStatus().degraded).toBe(true);
+      expect(pipeline.getStatus().degradedReason).toBe('REJECTED_IDENTITY_CONFLICT');
+
+      pipeline.dispose();
+      authEngine.dispose();
+    });
+  });
+
+  describe('M3.1.1: Direct ingestRepairBatch Membership Epoch Hardening', () => {
+    it('enforces batch-level membershipEpoch when present and rejects empty batches omitting membershipEpoch', () => {
+      const epochCap = createEpochTransitionCapability('coord-1', 'session-001');
+      const transportCap = createTransportRegistrationCapability('t-1', 'session-001');
+      const authEngine = new LeaderlessSyncEngine({
+        sessionId: 'session-001',
+        localPeerId: 'peer-local',
+        clock: { now: () => 1000 },
+        epochCapability: epochCap,
+        transportCapability: transportCap,
+      });
+      authEngine.authorizePeerGeneration('peer-supplier', 1);
+      authEngine.transitionEpoch(2, epochCap);
+
+      const observations: Readonly<OperationOutcomeObservation>[] = [];
+      authEngine.onOperationOutcome((obs) => observations.push(obs));
+      const ctx = createAuthenticatedSupplierContext(authEngine, 'peer-supplier', 1, transportCap);
+
+      const baseOp = {
+        logicalEventId: 'op-a1',
+        originPeerId: 'peer-A',
+        membershipEpoch: 2,
+        messageType: 'PLAY' as const,
+        logicalTimestamp: 1,
+        originSequenceNumber: 1,
+        causalContext: {},
+        payload: {},
+      };
+
+      for (const invalidEpoch of [0, -1, 1.5, Number.NaN, '2']) {
+        const res = authEngine.ingestRepairBatch(
+          {
+            requestId: `req-invalid-${String(invalidEpoch)}`,
+            sessionId: 'session-001',
+            supplierPeerId: 'peer-supplier',
+            originPeerId: 'peer-A',
+            fromSequence: 1,
+            toSequence: 1,
+            membershipEpoch: invalidEpoch as unknown as number,
+            operations: [baseOp],
+          },
+          ctx,
+        );
+        expect(res).toHaveLength(1);
+        expect(res[0]!.accepted).toBe(false);
+        expect(res[0]!.code).toBe('REJECTED_INVALID');
+      }
+
+      for (const mismatchedEpoch of [1, 3]) {
+        const res = authEngine.ingestRepairBatch(
+          {
+            requestId: `req-mismatch-${mismatchedEpoch}`,
+            sessionId: 'session-001',
+            supplierPeerId: 'peer-supplier',
+            originPeerId: 'peer-A',
+            fromSequence: 1,
+            toSequence: 1,
+            membershipEpoch: mismatchedEpoch,
+            operations: [
+              {
+                ...baseOp,
+                logicalEventId: `op-mismatch-${mismatchedEpoch}`,
+                membershipEpoch: mismatchedEpoch,
+              },
+            ],
+          },
+          ctx,
+        );
+        expect(res).toHaveLength(1);
+        expect(res[0]!.accepted).toBe(false);
+        expect(res[0]!.code).toBe('REJECTED_OBSOLETE_EPOCH');
+      }
+
+      // Empty batch omitting membershipEpoch must fail closed pre-loop
+      const emptyRes = authEngine.ingestRepairBatch(
+        {
+          supplierPeerId: 'peer-supplier',
+          originPeerId: 'peer-A',
+          fromSequence: 1,
+          toSequence: 1,
+          operations: [],
+        } as any,
+        ctx,
+      );
+      expect(emptyRes).toHaveLength(1);
+      expect(emptyRes[0]!.accepted).toBe(false);
+      expect(emptyRes[0]!.code).toBe('REJECTED_INVALID');
+
+      expect(observations).toHaveLength(8);
+      for (const obs of observations) {
+        expect(Object.isFrozen(obs)).toBe(true);
+        expect(Object.isFrozen(obs.decision)).toBe(true);
+        expect(obs.scope).toBe('BATCH');
+        expect(obs.source).toBe('REPAIR_BATCH');
+        expect(obs.senderPeerId).toBe('peer-supplier');
+      }
+
+      expect(authEngine.pendingQueueSize).toBe(0);
+      expect(authEngine.logSize).toBe(0);
+      expect(authEngine.replicationFrontier).toEqual({});
+      expect(authEngine.getState().status).toBe('paused');
+      expect(authEngine.getState().stateVersion).toBe(0);
+
+      authEngine.dispose();
+    });
+
+    it('validates every raw operation membershipEpoch before duplicate lookup, pendingQueue, or admitOperation', () => {
+      const epochCap = createEpochTransitionCapability('coord-1', 'session-001');
+      const transportCap = createTransportRegistrationCapability('t-1', 'session-001');
+      const authEngine = new LeaderlessSyncEngine({
+        sessionId: 'session-001',
+        localPeerId: 'peer-local',
+        clock: { now: () => 1000 },
+        epochCapability: epochCap,
+        transportCapability: transportCap,
+      });
+      authEngine.authorizePeerGeneration('peer-supplier', 1);
+      authEngine.transitionEpoch(2, epochCap);
+
+      const ctx = createAuthenticatedSupplierContext(authEngine, 'peer-supplier', 1, transportCap);
+
+      // Seed one valid epoch-2 operation so duplicate & out-of-order pendingQueue paths are exercised
+      const seedRes = authEngine.ingestRepairBatch(
+        {
+          requestId: 'req-seed',
+          sessionId: 'session-001',
+          supplierPeerId: 'peer-supplier',
+          originPeerId: 'peer-A',
+          fromSequence: 1,
+          toSequence: 1,
+          membershipEpoch: 2,
+          operations: [
+            {
+              logicalEventId: 'op-a1',
+              originPeerId: 'peer-A',
+              membershipEpoch: 2,
+              messageType: 'PLAY',
+              logicalTimestamp: 1,
+              originSequenceNumber: 1,
+              causalContext: {},
+              payload: {},
+            },
+          ],
+        },
+        ctx,
+      );
+      expect(seedRes[0]!.code).toBe('APPLIED');
+      const stateAfterSeed = authEngine.getState();
+
+      const observations: Readonly<OperationOutcomeObservation>[] = [];
+      authEngine.onOperationOutcome(() => {
+        throw new Error('observer boom');
+      });
+      authEngine.onOperationOutcome((obs) => observations.push(obs));
+
+      const invalidCases = [
+        { label: 'missing-op-epoch', epoch: undefined, seq: 3, id: 'op-a3-missing', expected: 'REJECTED_INVALID' },
+        { label: 'zero-op-epoch', epoch: 0, seq: 3, id: 'op-a3-zero', expected: 'REJECTED_INVALID' },
+        { label: 'float-op-epoch', epoch: 2.5, seq: 3, id: 'op-a3-float', expected: 'REJECTED_INVALID' },
+        { label: 'nan-op-epoch', epoch: Number.NaN, seq: 3, id: 'op-a3-nan', expected: 'REJECTED_INVALID' },
+        { label: 'stale-out-of-order-op', epoch: 1, seq: 3, id: 'op-a3-stale', expected: 'REJECTED_OBSOLETE_EPOCH' },
+        { label: 'future-out-of-order-op', epoch: 3, seq: 3, id: 'op-a3-future', expected: 'REJECTED_OBSOLETE_EPOCH' },
+        { label: 'stale-duplicate-id-op', epoch: 1, seq: 1, id: 'op-a1', expected: 'REJECTED_OBSOLETE_EPOCH' },
+      ] as const;
+
+      for (const tc of invalidCases) {
+        const res = authEngine.ingestRepairBatch(
+          {
+            requestId: `req-${tc.label}`,
+            sessionId: 'session-001',
+            supplierPeerId: 'peer-supplier',
+            originPeerId: 'peer-A',
+            fromSequence: tc.seq,
+            toSequence: tc.seq,
+            membershipEpoch: 2,
+            operations: [
+              {
+                logicalEventId: tc.id,
+                originPeerId: 'peer-A',
+                membershipEpoch: tc.epoch as number,
+                messageType: 'SEEK',
+                logicalTimestamp: 2,
+                originSequenceNumber: tc.seq,
+                causalContext: tc.seq === 3 ? { 'peer-A': 2 } : {},
+                payload: { targetPositionMs: 4321 },
+              },
+            ],
+          },
+          ctx,
+        );
+        expect(res).toHaveLength(1);
+        expect(res[0]!.accepted).toBe(false);
+        expect(res[0]!.code).toBe(tc.expected);
+      }
+
+      expect(observations).toHaveLength(invalidCases.length);
+      for (const obs of observations) {
+        expect(Object.isFrozen(obs)).toBe(true);
+        expect(Object.isFrozen(obs.decision)).toBe(true);
+        expect(obs.scope).toBe('OPERATION');
+        expect(obs.source).toBe('REPAIR_BATCH');
+      }
+      expect(authEngine.getStats().listenerErrorCount).toBe(invalidCases.length);
+      expect(authEngine.pendingQueueSize).toBe(0);
+      expect(authEngine.logSize).toBe(1);
+      expect(authEngine.getOperationLog().get('op-a3-stale')).toBeUndefined();
+      expect(authEngine.getOperationLog().get('op-a3-future')).toBeUndefined();
+      expect(authEngine.replicationFrontier).toEqual({ 'peer-A': 1 });
+      expect(authEngine.getState()).toBe(stateAfterSeed);
+
+      authEngine.dispose();
+    });
+
+    it('rejects invalid operations individually in mixed batches while preserving valid admission, buffering, and Phase 7.3 omitted-metadata compatibility', () => {
+      const epochCap = createEpochTransitionCapability('coord-1', 'session-001');
+      const transportCap = createTransportRegistrationCapability('t-1', 'session-001');
+      const authEngine = new LeaderlessSyncEngine({
+        sessionId: 'session-001',
+        localPeerId: 'peer-local',
+        clock: { now: () => 1000 },
+        epochCapability: epochCap,
+        transportCapability: transportCap,
+      });
+      authEngine.authorizePeerGeneration('peer-supplier', 1);
+      const ctx = createAuthenticatedSupplierContext(authEngine, 'peer-supplier', 1, transportCap);
+
+      // Phase 7.3 compatibility batch omitting sessionId and batch.membershipEpoch works cleanly at epoch 1
+      const compatDecisions = authEngine.ingestRepairBatch(
+        {
+          supplierPeerId: 'peer-supplier',
+          originPeerId: 'peer-compat',
+          fromSequence: 1,
+          toSequence: 1,
+          operations: [
+            {
+              logicalEventId: 'compat-1',
+              originPeerId: 'peer-compat',
+              membershipEpoch: 1,
+              messageType: 'PLAY',
+              logicalTimestamp: 1,
+              originSequenceNumber: 1,
+              causalContext: {},
+              payload: {},
+            },
+          ],
+        } as any,
+        ctx,
+      );
+      expect(compatDecisions.map((d) => d.code)).toEqual(['APPLIED']);
+      expect(authEngine.replicationFrontier['peer-compat']).toBe(1);
+      expect(authEngine.getState().status).toBe('playing');
+
+      // Mixed Phase 7.3 compatibility batch (omitted sessionId & batch.membershipEpoch): valid op applies, future op rejects individually
+      const compatMixedDecisions = authEngine.ingestRepairBatch(
+        {
+          supplierPeerId: 'peer-supplier',
+          originPeerId: 'peer-compat',
+          fromSequence: 2,
+          toSequence: 3,
+          operations: [
+            {
+              logicalEventId: 'compat-2-valid',
+              originPeerId: 'peer-compat',
+              membershipEpoch: 1,
+              messageType: 'SEEK',
+              logicalTimestamp: 2,
+              originSequenceNumber: 2,
+              causalContext: { 'peer-compat': 1 },
+              payload: { targetPositionMs: 750 },
+            },
+            {
+              logicalEventId: 'compat-3-future',
+              originPeerId: 'peer-compat',
+              membershipEpoch: 2,
+              messageType: 'PAUSE',
+              logicalTimestamp: 3,
+              originSequenceNumber: 3,
+              causalContext: { 'peer-compat': 2 },
+              payload: {},
+            },
+          ],
+        } as any,
+        ctx,
+      );
+      expect(compatMixedDecisions.map((d) => d.code)).toEqual([
+        'APPLIED',
+        'REJECTED_OBSOLETE_EPOCH',
+      ]);
+      expect(authEngine.replicationFrontier['peer-compat']).toBe(2);
+      expect(authEngine.getOperationLog().get('compat-3-future')).toBeUndefined();
+
+      // Advance to epoch 2 and send mixed batch on same origin (missing seq 2 has stale epoch; seq 3 valid) plus bad other-origin op
+      authEngine.transitionEpoch(2, epochCap);
+      const observations: Readonly<OperationOutcomeObservation>[] = [];
+      authEngine.onOperationOutcome((obs) => observations.push(obs));
+
+      const mixedDecisions = authEngine.ingestRepairBatch(
+        {
+          requestId: 'req-mixed-1',
+          sessionId: 'session-001',
+          supplierPeerId: 'peer-supplier',
+          originPeerId: '',
+          fromSequence: 1,
+          toSequence: 3,
+          membershipEpoch: 2,
+          operations: [
+            {
+              logicalEventId: 'm-c1',
+              originPeerId: 'peer-C',
+              membershipEpoch: 2,
+              messageType: 'SEEK',
+              logicalTimestamp: 1,
+              originSequenceNumber: 1,
+              causalContext: {},
+              payload: { targetPositionMs: 1200 },
+            },
+            {
+              logicalEventId: 'm-c2-stale',
+              originPeerId: 'peer-C',
+              membershipEpoch: 1,
+              messageType: 'SEEK',
+              logicalTimestamp: 2,
+              originSequenceNumber: 2,
+              causalContext: { 'peer-C': 1 },
+              payload: { targetPositionMs: 9000 },
+            },
+            {
+              logicalEventId: 'm-d1-future',
+              originPeerId: 'peer-D',
+              membershipEpoch: 3,
+              messageType: 'SEEK',
+              logicalTimestamp: 1,
+              originSequenceNumber: 1,
+              causalContext: {},
+              payload: { targetPositionMs: 5000 },
+            },
+            {
+              logicalEventId: 'm-c3-valid',
+              originPeerId: 'peer-C',
+              membershipEpoch: 2,
+              messageType: 'PAUSE',
+              logicalTimestamp: 3,
+              originSequenceNumber: 3,
+              causalContext: { 'peer-C': 2 },
+              payload: {},
+            },
+          ],
+        },
+        ctx,
+      );
+
+      expect(mixedDecisions.map((d) => d.code)).toEqual([
+        'APPLIED',
+        'REJECTED_OBSOLETE_EPOCH',
+        'REJECTED_OBSOLETE_EPOCH',
+        'BUFFERED_PENDING_DEPENDENCY',
+      ]);
+      expect(observations.map((o) => o.decision.code)).toEqual([
+        'APPLIED',
+        'REJECTED_OBSOLETE_EPOCH',
+        'REJECTED_OBSOLETE_EPOCH',
+        'BUFFERED_PENDING_DEPENDENCY',
+      ]);
+      expect(authEngine.getOperationLog().get('m-c1')).toBeDefined();
+      expect(authEngine.getOperationLog().get('m-c2-stale')).toBeUndefined();
+      expect(authEngine.getOperationLog().get('m-d1-future')).toBeUndefined();
+      expect(authEngine.replicationFrontier['peer-C']).toBe(1);
+      expect(authEngine.replicationFrontier['peer-D']).toBeUndefined();
+      expect(authEngine.pendingQueueSize).toBe(1);
+      expect(authEngine.getPendingGaps()).toEqual([
+        { originPeerId: 'peer-C', fromSequence: 2, toSequence: 2 },
+      ]);
+      expect(authEngine.getState().status).toBe('playing');
+
+      // Delivering valid epoch-2 m-c2 drains buffered valid m-c3-valid
+      const drainDecisions = authEngine.ingestRepairBatch(
+        {
+          requestId: 'req-mixed-drain',
+          sessionId: 'session-001',
+          supplierPeerId: 'peer-supplier',
+          originPeerId: 'peer-C',
+          fromSequence: 2,
+          toSequence: 2,
+          membershipEpoch: 2,
+          operations: [
+            {
+              logicalEventId: 'm-c2-valid',
+              originPeerId: 'peer-C',
+              membershipEpoch: 2,
+              messageType: 'SEEK',
+              logicalTimestamp: 2,
+              originSequenceNumber: 2,
+              causalContext: { 'peer-C': 1 },
+              payload: { targetPositionMs: 2200 },
+            },
+          ],
+        },
+        ctx,
+      );
+      expect(drainDecisions.map((d) => d.code)).toEqual(['APPLIED']);
+      expect(authEngine.replicationFrontier['peer-C']).toBe(3);
+      expect(authEngine.pendingQueueSize).toBe(0);
+      expect(authEngine.getState().status).toBe('paused');
+
+      authEngine.dispose();
     });
   });
 });

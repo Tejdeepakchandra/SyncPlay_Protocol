@@ -165,6 +165,7 @@ export interface AntiEntropyStatus {
   readonly totalRepairsCompleted: number;
   readonly totalRepairsFailed: number;
   readonly degraded: boolean;
+  readonly recoveryInProgress?: boolean;
 }
 
 /**
@@ -194,6 +195,8 @@ export interface InFlightRepairRequest {
   readonly timerId: unknown;
   retryCount: number;
   readonly attemptedSuppliers: Set<string>;
+  discoveryDeadlineAt?: number;
+  isRecoveryTask?: boolean;
 }
 
 /**
@@ -218,6 +221,7 @@ export interface RepairPipelineStatus {
   readonly totalRepairsFailed: number;
   readonly degraded: boolean;
   readonly degradedReason?: string;
+  readonly recoveryInProgress?: boolean;
 }
 
 /**
@@ -238,6 +242,12 @@ export interface RepairPipelineOptions {
 
   /** Maximum concurrent in-flight requests room-wide (default: 16). */
   readonly maxConcurrentRequestsTotal?: number;
+
+  /** Bounded grace period while awaiting peer digests from connected peers (default: 5000ms). */
+  readonly supplierDiscoveryGraceMs?: number;
+
+  /** Bounded maximum queued pending gap slices before spilling to exhaustedGaps (default: 256). */
+  readonly maxPendingGaps?: number;
 
   /** Optional RTT provider returning smoothed RTT in milliseconds for supplier ranking. */
   readonly rttProvider?: (peerId: string) => number | undefined;
@@ -364,8 +374,11 @@ export interface IAntiEntropyManager {
   /** Cancels active repair requests to a departing peer. */
   onPeerDisconnected(peerId: string): void;
 
+  /** Records peer connection readiness at its current connection generation. */
+  onPeerConnected?(peerId: string, generation: number): void;
+
   /** Invalidates and fails over in-flight requests bound to an obsolete supplier connection generation. */
-  onPeerGenerationChanged?(peerId: string, newGeneration: number): void;
+  onPeerGenerationChanged?(peerId: string, newGeneration: number, previousGeneration?: number): void;
 
   /** Resets state upon membership epoch transition. */
   onEpochTransition(newEpoch: number): void;

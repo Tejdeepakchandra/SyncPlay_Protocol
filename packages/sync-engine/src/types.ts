@@ -195,6 +195,29 @@ export const DEFAULT_SYNC_ENGINE_CONFIG = {
 
 export type StateChangeListener = (state: Readonly<PlaybackState>) => void;
 export type DecisionListener = (event: AnyControlSyncEvent, decision: Readonly<EngineDecision>) => void;
+
+export type OperationOutcomeScope = 'OPERATION' | 'BATCH';
+export type OperationOutcomeSource = 'REPAIR_BATCH' | 'PENDING_DRAIN';
+
+export interface OperationOutcomeObservation {
+  readonly scope: OperationOutcomeScope;
+  readonly source: OperationOutcomeSource;
+  readonly decision: Readonly<EngineDecision>;
+  readonly requestId?: string;
+  readonly originPeerId?: string;
+  readonly senderPeerId?: string;
+  readonly membershipEpoch?: number;
+  readonly logicalEventId?: string;
+  readonly messageType?: string;
+  readonly logicalTimestamp?: number;
+  readonly originSequenceNumber?: number;
+  readonly reorderedReplay?: boolean;
+}
+
+export type OperationOutcomeListener = (
+  observation: Readonly<OperationOutcomeObservation>,
+) => void;
+
 export type Unsubscribe = () => void;
 
 // ── Core SyncEngine Interface ────────────────────────────────
@@ -263,6 +286,12 @@ export interface SyncEngine extends SyncEventReceiver {
    * Subscriber exceptions are isolated.
    */
   onDecision(listener: DecisionListener): Unsubscribe;
+
+  /**
+   * Subscribe to engine-owned operation/batch outcomes during repair ingestion
+   * and pending dependency drain. Subscriber exceptions are isolated.
+   */
+  onOperationOutcome?(listener: OperationOutcomeListener): Unsubscribe;
 
   /**
    * Export current state as a portable, serializable snapshot conforming to StateSnapshotPayload.

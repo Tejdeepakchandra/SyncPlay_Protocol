@@ -101,8 +101,8 @@ export class AntiEntropyManager implements IAntiEntropyManager {
     this.lastTokenRefillAt = this.clock.now();
 
     // Auto-listen to peer generation changes on the engine
-    this.engine.onPeerGenerationChange?.((peerId, newGen) => {
-      this.onPeerGenerationChanged(peerId, newGen);
+    this.engine.onPeerGenerationChange?.((peerId, newGen, oldGen) => {
+      this.onPeerGenerationChanged(peerId, newGen, oldGen);
     });
 
     // Register this manager with the engine
@@ -206,6 +206,14 @@ export class AntiEntropyManager implements IAntiEntropyManager {
   }
 
   /**
+   * Records peer connection readiness at its current connection generation.
+   */
+  public onPeerConnected(peerId: string, generation: number): void {
+    if (this.disposed) return;
+    this.pipeline.onPeerConnected(peerId, generation);
+  }
+
+  /**
    * Resets anti-entropy scheduling upon membership epoch transition.
    */
   public onEpochTransition(newEpoch: number): void {
@@ -271,9 +279,13 @@ export class AntiEntropyManager implements IAntiEntropyManager {
   /**
    * Invalidates and fails over in-flight requests bound to an obsolete supplier connection generation.
    */
-  public onPeerGenerationChanged(peerId: string, newGeneration: number): void {
+  public onPeerGenerationChanged(
+    peerId: string,
+    newGeneration: number,
+    previousGeneration?: number,
+  ): void {
     if (this.disposed) return;
-    this.pipeline.onPeerGenerationChanged(peerId, newGeneration);
+    this.pipeline.onPeerGenerationChanged(peerId, newGeneration, previousGeneration);
   }
 
   /**
@@ -299,6 +311,7 @@ export class AntiEntropyManager implements IAntiEntropyManager {
       totalRepairsCompleted: pipelineStatus.totalRepairsCompleted,
       totalRepairsFailed: pipelineStatus.totalRepairsFailed,
       degraded: pipelineStatus.degraded,
+      recoveryInProgress: pipelineStatus.recoveryInProgress,
     };
   }
 

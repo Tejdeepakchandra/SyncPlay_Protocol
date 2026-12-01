@@ -12,17 +12,21 @@
  */
 
 import type { StateSnapshotPayload } from '@syncplay/protocol';
-import type { AnyControlSyncEvent } from '@syncplay/control-events';
+import type { AnyControlSyncEvent, CausalControlEventReceiver } from '@syncplay/control-events';
 import type {
   SyncEngine,
   PlaybackState,
   EngineDecision,
+  EngineDecisionCode,
   EngineStatus,
   EngineStats,
   Clock,
   SyncEngineConfig,
   StateChangeListener,
   DecisionListener,
+  OperationOutcomeSource,
+  OperationOutcomeObservation,
+  OperationOutcomeListener,
   Unsubscribe,
 } from '../types.js';
 import { SyncEngineError } from '../errors.js';
@@ -366,6 +370,9 @@ export class TrustedTransportAdapter {
       messageType: 'membershipEpoch' in response ? 'OPERATION_BATCH' : 'REPAIR_REJECTED',
       sessionId: this.engine.sessionId,
       senderPeerId: this.engine.localPeerId,
+      ...(this.engine.hasExplicitLocalConnectionGeneration()
+        ? { connectionGeneration: this.engine.getLocalConnectionGeneration() }
+        : {}),
       messageId: response.requestId,
       logicalEventId: response.requestId,
       originPeerId: 'originPeerId' in response ? response.originPeerId : response.targetOriginPeerId,
@@ -417,6 +424,9 @@ export class TrustedTransportAdapter {
       messageType: 'REPAIR_REQUEST',
       sessionId: this.engine.sessionId,
       senderPeerId: this.engine.localPeerId,
+      ...(this.engine.hasExplicitLocalConnectionGeneration()
+        ? { connectionGeneration: this.engine.getLocalConnectionGeneration() }
+        : {}),
       messageId: request.requestId,
       logicalEventId: request.requestId,
       originPeerId: request.targetOriginPeerId,
@@ -492,6 +502,9 @@ export class TrustedTransportAdapter {
           messageType: 'STATE_DIGEST',
           sessionId: this.engine.sessionId,
           senderPeerId: this.engine.localPeerId,
+          ...(this.engine.hasExplicitLocalConnectionGeneration()
+            ? { connectionGeneration: this.engine.getLocalConnectionGeneration() }
+            : {}),
           messageId: `digest-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           membershipEpoch: this.engine.epoch,
           payload: digest,
@@ -554,6 +567,15 @@ export class TrustedTransportAdapter {
     };
   }
 
+  private isCurrentMembershipEpoch(epoch: unknown, expectedEpoch = this.engine.epoch): boolean {
+    return (
+      typeof epoch === 'number' &&
+      Number.isSafeInteger(epoch) &&
+      epoch >= 1 &&
+      epoch === expectedEpoch
+    );
+  }
+
   private handleInboundDataChannelMessage(mesh: PeerMesh, inbound: InboundMessage): void {
     const msg = inbound.message;
     if (!msg) return;
@@ -576,10 +598,17 @@ export class TrustedTransportAdapter {
 
     const type = msg.messageType;
 
+    // Symmetric outer connectionGeneration guard when stamped
+    if (msg.connectionGeneration !== undefined && msg.connectionGeneration !== peerStatus.generation) {
+      return;
+    }
+
+    const currentEpoch = this.engine.epoch;
+
     // REPAIR_REQUEST (M4 supplier servicing)
     if (type === 'REPAIR_REQUEST' || type === 'sync:repair-request') {
-      if (msg.membershipEpoch !== this.engine.epoch) {
-        return; // Stale epoch request: drop
+      if (!this.isCurrentMembershipEpoch(msg.membershipEpoch, currentEpoch)) {
+        return; // Missing, invalid, or mismatched outer membershipEpoch: drop
       }
       this.handleInboundRepairRequest(
         msg.payload as RepairRequestPayload,
@@ -591,8 +620,22 @@ export class TrustedTransportAdapter {
 
     // OPERATION_BATCH (M3 requester ingestion)
     if (type === 'OPERATION_BATCH' || type === 'sync:operation-batch') {
+      if (!this.isCurrentMembershipEpoch(msg.membershipEpoch, currentEpoch)) {
+        return; // Missing, invalid, or mismatched outer membershipEpoch: drop before context registration
+      }
+      const batchPayload = msg.payload as Partial<OperationBatchPayload> | undefined;
+      if (
+        !batchPayload ||
+        typeof batchPayload !== 'object' ||
+        Array.isArray(batchPayload) ||
+        !Array.isArray(batchPayload.operations) ||
+        batchPayload.sessionId !== this.engine.sessionId ||
+        !this.isCurrentMembershipEpoch(batchPayload.membershipEpoch, currentEpoch)
+      ) {
+        return;
+      }
       this.handleInboundRepairBatch(
-        msg.payload as OperationBatchPayload,
+        batchPayload as OperationBatchPayload,
         inbound.fromPeerId,
         peerStatus.generation,
       );
@@ -601,6 +644,9 @@ export class TrustedTransportAdapter {
 
     // REPAIR_REJECTED (M3 requester failover)
     if (type === 'REPAIR_REJECTED' || type === 'sync:repair-rejected') {
+      if (!this.isCurrentMembershipEpoch(msg.membershipEpoch, currentEpoch)) {
+        return; // Missing, invalid, or mismatched outer membershipEpoch: drop before mutating pipeline state
+      }
       this.handleInboundRepairRejected(
         msg.payload as RepairRejectedPayload,
         inbound.fromPeerId,
@@ -612,7 +658,7 @@ export class TrustedTransportAdapter {
     // STATE_DIGEST (Anti-entropy comparison)
     if (type === 'STATE_DIGEST' || type === 'sync:state-digest') {
       const digestPayload = msg.payload as Partial<StateDigestPayload> | undefined;
-      if (!digestPayload || typeof digestPayload !== 'object') {
+      if (!digestPayload || typeof digestPayload !== 'object' || Array.isArray(digestPayload)) {
         return;
       }
 
@@ -633,8 +679,10 @@ export class TrustedTransportAdapter {
       }
 
       // 4. Outer and inner membership epochs match current engine epoch (strictly required for STATE_DIGEST)
-      const currentEpoch = this.engine.epoch;
-      if (msg.membershipEpoch !== currentEpoch || digestPayload.membershipEpoch !== currentEpoch) {
+      if (
+        !this.isCurrentMembershipEpoch(msg.membershipEpoch, currentEpoch) ||
+        !this.isCurrentMembershipEpoch(digestPayload.membershipEpoch, currentEpoch)
+      ) {
         return;
       }
 
@@ -653,8 +701,14 @@ export class TrustedTransportAdapter {
 
   private handlePeerStatusChange(status: PeerStatus): void {
     if (status.state === 'CONNECTED') {
+      const previousGeneration = this.engine.getPeerGeneration(status.peerId);
       this.engine.authorizePeerGeneration(status.peerId, status.generation);
-      this.antiEntropyManager?.onPeerGenerationChanged?.(status.peerId, status.generation);
+      this.antiEntropyManager?.onPeerGenerationChanged?.(
+        status.peerId,
+        status.generation,
+        previousGeneration,
+      );
+      this.antiEntropyManager?.onPeerConnected?.(status.peerId, status.generation);
       if (status.dataChannelState === 'open') {
         this.antiEntropyManager?.triggerReactiveDigest?.();
         this.antiEntropyManager?.reconcileGaps?.();
@@ -673,6 +727,7 @@ export class TrustedTransportAdapter {
 export interface LeaderlessSyncEngineConfig extends SyncEngineConfig {
   readonly initialClock?: number;
   readonly logCapacity?: number;
+  readonly localConnectionGeneration?: number;
   readonly epochCapability?: EpochTransitionCapability;
   readonly transportCapability?: TransportRegistrationCapability;
   readonly supplierCapability?: TransportRegistrationCapability;
@@ -680,7 +735,7 @@ export interface LeaderlessSyncEngineConfig extends SyncEngineConfig {
   readonly recoveryInstallationCapability?: RecoveryInstallationCapability;
 }
 
-export class LeaderlessSyncEngine implements SyncEngine {
+export class LeaderlessSyncEngine implements SyncEngine, CausalControlEventReceiver {
   private readonly config: ResolvedSyncEngineConfig;
   private readonly clock: Clock;
   private readonly logCapacity: number;
@@ -693,11 +748,13 @@ export class LeaderlessSyncEngine implements SyncEngine {
   private recoveryActive = false;
   private readonly deferredStateChanges: PlaybackState[] = [];
   private readonly deferredDecisions: EngineDecision[] = [];
+  private readonly deferredOperationOutcomes: Readonly<OperationOutcomeObservation>[] = [];
 
   private readonly conflictResolver: ConflictResolver;
 
   // External / Non-authoritative metadata
   private readonly peerGenerations = new Map<string, number>();
+  private explicitLocalConnectionGeneration = false;
   private readonly compactionManager = new CompactionManager();
   private readonly authorizedEpochCapability?: EpochTransitionCapability;
   private readonly authorizedTransportCapability?: TransportRegistrationCapability;
@@ -708,6 +765,7 @@ export class LeaderlessSyncEngine implements SyncEngine {
 
   private readonly stateChangeListeners = new Set<StateChangeListener>();
   private readonly decisionListeners = new Set<DecisionListener>();
+  private readonly operationOutcomeListeners = new Set<OperationOutcomeListener>();
   private readonly peerGenerationListeners = new Set<
     (peerId: string, newGen: number, oldGen?: number) => void
   >();
@@ -755,6 +813,21 @@ export class LeaderlessSyncEngine implements SyncEngine {
     this.authorizedRecoveryCapability = recoveryCap
       ? Object.freeze(recoveryCap)
       : undefined;
+
+    if (config.localConnectionGeneration !== undefined) {
+      if (
+        typeof config.localConnectionGeneration !== 'number' ||
+        !Number.isSafeInteger(config.localConnectionGeneration) ||
+        config.localConnectionGeneration < 1
+      ) {
+        throw new SyncEngineError(
+          'INVALID_ARGUMENT',
+          `Invalid localConnectionGeneration ${config.localConnectionGeneration}: must be a positive safe integer`,
+        );
+      }
+      this.explicitLocalConnectionGeneration = true;
+      this.peerGenerations.set(this.config.localPeerId, config.localConnectionGeneration);
+    }
 
     const logCapacity = config.logCapacity ?? 256;
     this.logCapacity = logCapacity;
@@ -952,6 +1025,18 @@ export class LeaderlessSyncEngine implements SyncEngine {
       for (const listener of this.decisionListeners) {
         try {
           listener(undefined as any, decision);
+        } catch {
+          this.mutableStats.listenerErrorCount++;
+        }
+      }
+    }
+
+    // Sequentially deferred repair/drain operation outcomes
+    while (this.deferredOperationOutcomes.length > 0) {
+      const observation = this.deferredOperationOutcomes.shift()!;
+      for (const listener of this.operationOutcomeListeners) {
+        try {
+          listener(observation);
         } catch {
           this.mutableStats.listenerErrorCount++;
         }
@@ -1236,9 +1321,18 @@ export class LeaderlessSyncEngine implements SyncEngine {
         `Invalid connection generation ${generation}: must be positive integer`,
       );
     }
-    if (this.peerGenerations.size >= 64 && !this.peerGenerations.has(peerId)) {
-      const firstKey = this.peerGenerations.keys().next().value;
-      if (firstKey) this.peerGenerations.delete(firstKey);
+    if (peerId === this.config.localPeerId) {
+      this.explicitLocalConnectionGeneration = true;
+    } else if (!this.peerGenerations.has(peerId)) {
+      const maxEntries = this.peerGenerations.has(this.config.localPeerId) ? 65 : 64;
+      if (this.peerGenerations.size >= maxEntries) {
+        for (const key of this.peerGenerations.keys()) {
+          if (key !== this.config.localPeerId) {
+            this.peerGenerations.delete(key);
+            break;
+          }
+        }
+      }
     }
     const oldGen = this.peerGenerations.get(peerId);
     this.peerGenerations.set(peerId, generation);
@@ -1265,6 +1359,18 @@ export class LeaderlessSyncEngine implements SyncEngine {
 
   public getPeerGeneration(peerId: string): number | undefined {
     return this.peerGenerations.get(peerId);
+  }
+
+  public hasExplicitLocalConnectionGeneration(): boolean {
+    return this.explicitLocalConnectionGeneration;
+  }
+
+  /**
+   * Returns the locally authorized sender connectionGeneration for this peer,
+   * defaulting to 1 until explicitly updated via config or authorizePeerGeneration().
+   */
+  public getLocalConnectionGeneration(): number {
+    return this.peerGenerations.get(this.config.localPeerId) ?? 1;
   }
 
   /**
@@ -1441,6 +1547,42 @@ export class LeaderlessSyncEngine implements SyncEngine {
     return () => this.decisionListeners.delete(listener);
   }
 
+  public onOperationOutcome(listener: OperationOutcomeListener): Unsubscribe {
+    this.operationOutcomeListeners.add(listener);
+    return () => this.operationOutcomeListeners.delete(listener);
+  }
+
+  /**
+   * Atomically validates, assigns causal metadata and transport generation, commits a
+   * local control operation exactly once, and returns the immutable stamped event
+   * whose wire message must be published by ControlEventServiceImpl.
+   */
+  public receiveLocalForOutbound(event: AnyControlSyncEvent): AnyControlSyncEvent {
+    const now = this.clock.now();
+    if (this.disposed) {
+      throw new SyncEngineError('DISPOSED', 'SyncEngine is disposed');
+    }
+    if (!event || event.origin !== 'local' || !event.message) {
+      throw new SyncEngineError(
+        'INVALID_ARGUMENT',
+        'receiveLocalForOutbound requires a valid local control event',
+      );
+    }
+    if (event.message.sessionId !== this.config.sessionId) {
+      throw new SyncEngineError(
+        'INVALID_PAYLOAD',
+        `Local event sessionId '${event.message.sessionId}' does not match engine sessionId '${this.config.sessionId}'`,
+      );
+    }
+    if (event.message.senderPeerId !== this.config.localPeerId) {
+      throw new SyncEngineError(
+        'INVALID_PAYLOAD',
+        `Local event senderPeerId '${event.message.senderPeerId}' does not match engine localPeerId '${this.config.localPeerId}'`,
+      );
+    }
+    return this.receiveLocal(event, now);
+  }
+
   /**
    * Consumes a control event candidate.
    * Local events throw SyncEngineError on validation failure.
@@ -1500,21 +1642,86 @@ export class LeaderlessSyncEngine implements SyncEngine {
     }
   }
 
+  private validateLocalPayload(messageType: string, payload: unknown): void {
+    const record =
+      payload !== null && typeof payload === 'object' ? (payload as Record<string, unknown>) : undefined;
+
+    switch (messageType) {
+      case 'PLAY': {
+        const targetPos = record?.['targetPositionMs'];
+        if (
+          targetPos !== undefined &&
+          (typeof targetPos !== 'number' || !Number.isFinite(targetPos) || targetPos < 0)
+        ) {
+          throw new SyncEngineError('INVALID_PAYLOAD', `Invalid play targetPositionMs: ${String(targetPos)}`);
+        }
+        return;
+      }
+      case 'PAUSE': {
+        const observedPos = record?.['observedPositionMs'];
+        if (
+          observedPos !== undefined &&
+          (typeof observedPos !== 'number' || !Number.isFinite(observedPos) || observedPos < 0)
+        ) {
+          throw new SyncEngineError(
+            'INVALID_PAYLOAD',
+            `Invalid pause observedPositionMs: ${String(observedPos)}`,
+          );
+        }
+        return;
+      }
+      case 'SEEK': {
+        const targetPos = record?.['targetPositionMs'];
+        if (typeof targetPos !== 'number' || !Number.isFinite(targetPos) || targetPos < 0) {
+          throw new SyncEngineError('INVALID_PAYLOAD', `Invalid seek targetPositionMs: ${String(targetPos)}`);
+        }
+        return;
+      }
+      case 'RATE_CHANGE': {
+        const rate = record?.['playbackRate'];
+        if (
+          typeof rate !== 'number' ||
+          !Number.isFinite(rate) ||
+          rate <= 0 ||
+          rate < this.config.minPlaybackRate ||
+          rate > this.config.maxPlaybackRate
+        ) {
+          throw new SyncEngineError('INVALID_PAYLOAD', `Invalid playbackRate: ${String(rate)}`);
+        }
+        return;
+      }
+      default:
+        throw new SyncEngineError('INVALID_PAYLOAD', `Unsupported control message type: ${messageType}`);
+    }
+  }
+
   /**
-   * Process local outbound event.
+   * Validates, computes distributed causal metadata and transport generation,
+   * commits a local operation atomically once, and returns the immutable stamped event.
    */
-  private receiveLocal(event: AnyControlSyncEvent, now: number): void {
+  private receiveLocal(event: AnyControlSyncEvent, now: number): AnyControlSyncEvent {
     const logicalEventId = event.message.logicalEventId;
     if (!logicalEventId || typeof logicalEventId !== 'string' || !logicalEventId.trim()) {
       throw new SyncEngineError('INVALID_PAYLOAD', 'Local control event requires logicalEventId');
     }
 
-    // Local sequence advance
-    this.localOriginSequence += 1;
-    const originSeq = this.localOriginSequence;
+    if (this.operationLog.has(logicalEventId)) {
+      throw new SyncEngineError(
+        'INVALID_PAYLOAD',
+        `Local control event ${logicalEventId} has already been committed; retries must use retry()`,
+      );
+    }
 
-    // Snapshot immutable causal context representing author's complete contiguous frontier
-    const causalContext = { ...this.localCausalContext };
+    // Validate control payload bounds BEFORE advancing sequence or clock state
+    this.validateLocalPayload(event.message.messageType, event.message.payload);
+
+    // Compute candidate sequence and causal frontier without mutating state yet
+    const originSeq = this.localOriginSequence + 1;
+    if (!Number.isSafeInteger(originSeq)) {
+      throw new SyncEngineError('CLOCK_OVERFLOW', 'Origin sequence overflow');
+    }
+
+    const causalContext: Record<string, number> = { ...this.localCausalContext };
     if (originSeq > 1) {
       causalContext[this.config.localPeerId] = originSeq - 1;
     }
@@ -1556,26 +1763,57 @@ export class LeaderlessSyncEngine implements SyncEngine {
 
     // Exact Lamport creation invariant: L(e) = 1 + max(dependencies in causalContext)
     const stampedTimestamp = dependencyClocks.length === 0 ? 1 : 1 + maxFrontierTimestamp;
-    this.clockManager.reseed(stampedTimestamp);
+    if (!Number.isSafeInteger(stampedTimestamp) || stampedTimestamp >= Number.MAX_SAFE_INTEGER - 1) {
+      throw new SyncEngineError('CLOCK_OVERFLOW', 'Lamport clock exceeded MAX_SAFE_INTEGER');
+    }
 
-    // Component-wise merge origin sequence into author's local causal frontier and replication vector
-    this.localCausalContext[this.config.localPeerId] = originSeq;
-    this.replicationVector[this.config.localPeerId] = originSeq;
+    const originPeerId = this.config.localPeerId;
+    const membershipEpoch = this.currentEpoch;
+    const connectionGeneration = this.getLocalConnectionGeneration();
+    const frozenCausalContext = Object.freeze({ ...causalContext });
+
+    const stampedMessage = Object.freeze({
+      ...event.message,
+      originPeerId,
+      membershipEpoch,
+      connectionGeneration,
+      logicalTimestamp: stampedTimestamp,
+      originSequenceNumber: originSeq,
+      causalContext: frozenCausalContext,
+    });
+
+    const stampedEvent = Object.freeze({
+      ...event,
+      message: stampedMessage,
+    }) as AnyControlSyncEvent;
 
     const storedOp: StoredOperation = {
       logicalEventId,
-      originPeerId: this.config.localPeerId,
-      senderPeerId: this.config.localPeerId,
-      membershipEpoch: this.currentEpoch,
-      messageType: event.message.messageType as any,
+      originPeerId,
+      senderPeerId: originPeerId,
+      membershipEpoch,
+      messageType: stampedMessage.messageType as StoredOperation['messageType'],
       logicalTimestamp: stampedTimestamp,
       originSequenceNumber: originSeq,
-      causalContext,
+      causalContext: { ...frozenCausalContext },
       appliedAtMonotonic: now,
-      payload: event.message.payload,
+      payload: stampedMessage.payload,
     };
 
     const insertResult = this.operationLog.insert(storedOp);
+    if (!insertResult.inserted) {
+      throw new SyncEngineError(
+        'INVALID_PAYLOAD',
+        `Local operation ${logicalEventId} could not be admitted (${insertResult.code})`,
+      );
+    }
+
+    // Single synchronous commit point after validation and log insertion succeed
+    this.clockManager.reseed(stampedTimestamp);
+    this.localOriginSequence = originSeq;
+    this.localCausalContext[originPeerId] = originSeq;
+    this.replicationVector[originPeerId] = originSeq;
+
     const reducerContext = this.getReducerContext();
 
     if (insertResult.isHead) {
@@ -1588,7 +1826,7 @@ export class LeaderlessSyncEngine implements SyncEngine {
         reducerContext,
         priors,
       );
-      this.commitState(nextState, decision, event);
+      this.commitState(nextState, decision, stampedEvent);
     } else {
       // Replay forward from base snapshot
       const baseSnap = this.operationLog.getBaseSnapshot() ?? this.baseSnapshot;
@@ -1598,8 +1836,10 @@ export class LeaderlessSyncEngine implements SyncEngine {
         now,
         reducerContext,
       );
-      this.commitState(finalState, decisions[decisions.length - 1]!, event);
+      this.commitState(finalState, decisions[decisions.length - 1]!, stampedEvent);
     }
+
+    return stampedEvent;
   }
 
   /**
@@ -1651,6 +1891,20 @@ export class LeaderlessSyncEngine implements SyncEngine {
 
     // Strict epoch fencing
     if (event.message.membershipEpoch !== undefined) {
+      if (
+        typeof event.message.membershipEpoch !== 'number' ||
+        !Number.isSafeInteger(event.message.membershipEpoch) ||
+        event.message.membershipEpoch < 1
+      ) {
+        this.recordDecision(event, {
+          accepted: false,
+          code: 'REJECTED_INVALID',
+          stateVersion: this.state.stateVersion,
+          decidedAt: now,
+          message: `Event has invalid membershipEpoch ${String(event.message.membershipEpoch)}`,
+        });
+        return;
+      }
       if (event.message.membershipEpoch < this.currentEpoch) {
         this.recordDecision(event, {
           accepted: false,
@@ -1683,12 +1937,60 @@ export class LeaderlessSyncEngine implements SyncEngine {
       }
     }
 
-    const originSeq = event.message.originSequenceNumber ?? 1;
-    const causalContext = event.message.causalContext ?? {};
+    const originSeq = event.message.originSequenceNumber;
+    if (
+      typeof originSeq !== 'number' ||
+      !Number.isSafeInteger(originSeq) ||
+      originSeq < 1
+    ) {
+      throw new SyncEngineError(
+        'INVALID_CAUSAL_TIMESTAMP',
+        'Remote event missing or invalid originSequenceNumber',
+      );
+    }
+
+    const rawCausalContext = event.message.causalContext;
+    if (
+      !rawCausalContext ||
+      typeof rawCausalContext !== 'object' ||
+      Array.isArray(rawCausalContext)
+    ) {
+      throw new SyncEngineError(
+        'INVALID_CAUSAL_TIMESTAMP',
+        'Remote event missing or invalid causalContext',
+      );
+    }
+    for (const [depPeer, depSeq] of Object.entries(rawCausalContext)) {
+      if (
+        !depPeer ||
+        typeof depSeq !== 'number' ||
+        !Number.isSafeInteger(depSeq) ||
+        depSeq < 0
+      ) {
+        throw new SyncEngineError(
+          'INVALID_CAUSAL_TIMESTAMP',
+          `Remote event has invalid causalContext entry for ${depPeer}`,
+        );
+      }
+    }
+    if ((rawCausalContext[originPeerId] ?? 0) >= originSeq) {
+      throw new SyncEngineError(
+        'INVALID_CAUSAL_TIMESTAMP',
+        `Remote event causalContext for ${originPeerId} must not reference sequence >= ${originSeq}`,
+      );
+    }
+    const causalContext = rawCausalContext;
 
     const logicalTimestamp = event.message.logicalTimestamp;
-    if (typeof logicalTimestamp !== 'number') {
-      throw new SyncEngineError('INVALID_CLOCK', 'Remote event missing logicalTimestamp');
+    if (
+      typeof logicalTimestamp !== 'number' ||
+      !Number.isSafeInteger(logicalTimestamp) ||
+      logicalTimestamp < 1
+    ) {
+      throw new SyncEngineError(
+        'INVALID_CAUSAL_TIMESTAMP',
+        'Remote event missing or invalid logicalTimestamp',
+      );
     }
 
     const storedOp: StoredOperation = {
@@ -1852,6 +2154,10 @@ export class LeaderlessSyncEngine implements SyncEngine {
     originalEvent: AnyControlSyncEvent | undefined,
     now: number,
     validationContext: 'LIVE_BROADCAST' | 'REPAIR_BATCH',
+    repairObservationContext?: {
+      readonly source: OperationOutcomeSource;
+      readonly requestId?: string;
+    },
   ): void {
     // 0. Check duplicate by logicalEventId or origin sequence with identity conflict verification
     const existingById = this.operationLog.get(op.logicalEventId);
@@ -1864,12 +2170,18 @@ export class LeaderlessSyncEngine implements SyncEngine {
           `Operation identity conflict for event ${op.logicalEventId}: immutable content altered`,
         );
       }
-      this.recordDecision(originalEvent ?? ({ message: op } as any), {
+      const decision: EngineDecision = Object.freeze({
         accepted: true,
         code: 'IGNORED_DUPLICATE',
         stateVersion: this.state.stateVersion,
         decidedAt: now,
       });
+      this.recordDecision(originalEvent, decision);
+      if (repairObservationContext) {
+        this.emitOperationOutcome(
+          this.buildOperationOutcome(repairObservationContext, decision, op, false),
+        );
+      }
       return;
     }
 
@@ -1889,12 +2201,18 @@ export class LeaderlessSyncEngine implements SyncEngine {
           `Operation identity conflict for event ${op.logicalEventId}: immutable content altered`,
         );
       }
-      this.recordDecision(originalEvent ?? ({ message: op } as any), {
+      const decision: EngineDecision = Object.freeze({
         accepted: true,
         code: 'IGNORED_DUPLICATE',
         stateVersion: this.state.stateVersion,
         decidedAt: now,
       });
+      this.recordDecision(originalEvent, decision);
+      if (repairObservationContext) {
+        this.emitOperationOutcome(
+          this.buildOperationOutcome(repairObservationContext, decision, op, false),
+        );
+      }
       return;
     }
 
@@ -1916,12 +2234,18 @@ export class LeaderlessSyncEngine implements SyncEngine {
           );
         }
       }
-      this.recordDecision(originalEvent ?? ({ message: op } as any), {
+      const decision: EngineDecision = Object.freeze({
         accepted: true,
         code: 'IGNORED_ALREADY_COMPACTED',
         stateVersion: this.state.stateVersion,
         decidedAt: now,
       });
+      this.recordDecision(originalEvent, decision);
+      if (repairObservationContext) {
+        this.emitOperationOutcome(
+          this.buildOperationOutcome(repairObservationContext, decision, op, false),
+        );
+      }
       return;
     }
 
@@ -1963,12 +2287,18 @@ export class LeaderlessSyncEngine implements SyncEngine {
     const insertResult = this.operationLog.insert(op);
     if (!insertResult.inserted) {
       if (insertResult.code === 'IGNORED_ALREADY_COMPACTED') {
-        this.recordDecision(originalEvent ?? ({ message: op } as any), {
+        const decision: EngineDecision = Object.freeze({
           accepted: true,
           code: 'IGNORED_ALREADY_COMPACTED',
           stateVersion: this.state.stateVersion,
           decidedAt: now,
         });
+        this.recordDecision(originalEvent, decision);
+        if (repairObservationContext) {
+          this.emitOperationOutcome(
+            this.buildOperationOutcome(repairObservationContext, decision, op, false),
+          );
+        }
         return;
       }
       if (insertResult.code === 'REJECTED_OUTSIDE_HORIZON') {
@@ -1992,17 +2322,37 @@ export class LeaderlessSyncEngine implements SyncEngine {
         reducerContext,
         priors,
       );
-      this.commitState(nextState, decision, originalEvent);
+      const frozenDecision = Object.freeze({ ...decision });
+      this.commitState(nextState, frozenDecision, originalEvent);
+      if (repairObservationContext) {
+        this.emitOperationOutcome(
+          this.buildOperationOutcome(repairObservationContext, frozenDecision, op, false),
+        );
+      }
     } else {
       // Speculative rollback/replay from base snapshot
       const baseSnap = this.operationLog.getBaseSnapshot() ?? this.baseSnapshot;
+      const allOps = this.operationLog.getAllOperations();
       const { finalState, decisions } = this.conflictResolver.replay(
         baseSnap,
-        this.operationLog.getAllOperations(),
+        allOps,
         now,
         reducerContext,
       );
-      this.commitState(finalState, decisions[decisions.length - 1]!, originalEvent);
+      const opIndex =
+        allOps[insertResult.index]?.logicalEventId === op.logicalEventId
+          ? insertResult.index
+          : allOps.findIndex((entry) => entry.logicalEventId === op.logicalEventId);
+      const rawOpDecision =
+        (opIndex >= 0 ? decisions[opIndex] : undefined) ?? decisions[decisions.length - 1]!;
+      const frozenTailDecision = Object.freeze({ ...decisions[decisions.length - 1]! });
+      const frozenOpDecision = Object.freeze({ ...rawOpDecision });
+      this.commitState(finalState, frozenTailDecision, originalEvent);
+      if (repairObservationContext) {
+        this.emitOperationOutcome(
+          this.buildOperationOutcome(repairObservationContext, frozenOpDecision, op, true),
+        );
+      }
     }
 
     // 5. Check if any buffered pending operations are now unblocked
@@ -2016,10 +2366,23 @@ export class LeaderlessSyncEngine implements SyncEngine {
     const unblocked = this.pendingQueue.drainSatisfied(this.replicationVector);
     for (const op of unblocked) {
       try {
-        this.admitOperation(op, undefined, now, 'REPAIR_BATCH');
+        this.admitOperation(op, undefined, now, 'REPAIR_BATCH', {
+          source: 'PENDING_DRAIN',
+        });
       } catch (err) {
-        // If an unblocked operation fails validation, log rejection
+        // If an unblocked operation fails validation, log and emit frozen rejection outcome
         this.mutableStats.eventsRejectedCount++;
+        const decision: EngineDecision = Object.freeze({
+          accepted: false,
+          code: this.mapRepairIngestionErrorCode(err),
+          stateVersion: this.state.stateVersion,
+          decidedAt: now,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        this.lastDecision = decision;
+        this.emitOperationOutcome(
+          this.buildOperationOutcome({ source: 'PENDING_DRAIN' }, decision, op, false),
+        );
       }
     }
   }
@@ -2047,34 +2410,38 @@ export class LeaderlessSyncEngine implements SyncEngine {
 
     // 1. Validate mandatory authenticated supplier transport context
     if (!transportContext || typeof transportContext !== 'object') {
-      const decision: EngineDecision = {
-        accepted: false,
-        code: 'REJECTED_INVALID',
-        stateVersion: this.state.stateVersion,
-        decidedAt: now,
-        message: 'Repair batch requires authenticated supplier transport context',
-      };
-      this.lastDecision = decision;
-      this.mutableStats.eventsReceivedCount += Math.max(1, batch.operations.length);
-      this.mutableStats.eventsRejectedCount += Math.max(1, batch.operations.length);
-      return [decision];
+      return [
+        this.rejectRepairBatchPreLoop(
+          batch,
+          {
+            accepted: false,
+            code: 'REJECTED_INVALID',
+            stateVersion: this.state.stateVersion,
+            decidedAt: now,
+            message: 'Repair batch requires authenticated supplier transport context',
+          },
+          undefined,
+        ),
+      ];
     }
 
     if (
       !transportContext.supplierPeerId ||
       typeof transportContext.supplierPeerId !== 'string'
     ) {
-      const decision: EngineDecision = {
-        accepted: false,
-        code: 'REJECTED_INVALID',
-        stateVersion: this.state.stateVersion,
-        decidedAt: now,
-        message: 'Repair batch requires valid supplierPeerId in transport context',
-      };
-      this.lastDecision = decision;
-      this.mutableStats.eventsReceivedCount += Math.max(1, batch.operations.length);
-      this.mutableStats.eventsRejectedCount += Math.max(1, batch.operations.length);
-      return [decision];
+      return [
+        this.rejectRepairBatchPreLoop(
+          batch,
+          {
+            accepted: false,
+            code: 'REJECTED_INVALID',
+            stateVersion: this.state.stateVersion,
+            decidedAt: now,
+            message: 'Repair batch requires valid supplierPeerId in transport context',
+          },
+          undefined,
+        ),
+      ];
     }
 
     // 2. Validate mandatory supplier connection generation from local peer lifecycle
@@ -2083,33 +2450,37 @@ export class LeaderlessSyncEngine implements SyncEngine {
       !Number.isInteger(transportContext.connectionGeneration) ||
       transportContext.connectionGeneration < 1
     ) {
-      const decision: EngineDecision = {
-        accepted: false,
-        code: 'REJECTED_INVALID',
-        stateVersion: this.state.stateVersion,
-        decidedAt: now,
-        message: 'Repair batch requires valid supplier connectionGeneration',
-      };
-      this.lastDecision = decision;
-      this.mutableStats.eventsReceivedCount += Math.max(1, batch.operations.length);
-      this.mutableStats.eventsRejectedCount += Math.max(1, batch.operations.length);
-      return [decision];
+      return [
+        this.rejectRepairBatchPreLoop(
+          batch,
+          {
+            accepted: false,
+            code: 'REJECTED_INVALID',
+            stateVersion: this.state.stateVersion,
+            decidedAt: now,
+            message: 'Repair batch requires valid supplier connectionGeneration',
+          },
+          undefined,
+        ),
+      ];
     }
 
     // 3. Validate unforgeable transport registration
     if (!this.validSupplierContexts.has(transportContext)) {
-      const decision: EngineDecision = {
-        accepted: false,
-        code: 'REJECTED_INVALID',
-        stateVersion: this.state.stateVersion,
-        decidedAt: now,
-        message:
-          'Fabricated or unauthenticated supplier transport context: context must be locally registered by transport adapter',
-      };
-      this.lastDecision = decision;
-      this.mutableStats.eventsReceivedCount += Math.max(1, batch.operations.length);
-      this.mutableStats.eventsRejectedCount += Math.max(1, batch.operations.length);
-      return [decision];
+      return [
+        this.rejectRepairBatchPreLoop(
+          batch,
+          {
+            accepted: false,
+            code: 'REJECTED_INVALID',
+            stateVersion: this.state.stateVersion,
+            decidedAt: now,
+            message:
+              'Fabricated or unauthenticated supplier transport context: context must be locally registered by transport adapter',
+          },
+          undefined,
+        ),
+      ];
     }
 
     const transportSupplierPeerId = transportContext.supplierPeerId;
@@ -2117,81 +2488,219 @@ export class LeaderlessSyncEngine implements SyncEngine {
 
     // 4. Reject forged supplier identity if payload claims a different peer than authenticated transport
     if (batch.supplierPeerId && batch.supplierPeerId !== transportSupplierPeerId) {
-      const decision: EngineDecision = {
-        accepted: false,
-        code: 'REJECTED_INVALID',
-        stateVersion: this.state.stateVersion,
-        decidedAt: now,
-        message: `Forged supplier identity: payload claims ${batch.supplierPeerId} but authenticated transport supplier is ${transportSupplierPeerId}`,
-      };
-      this.lastDecision = decision;
-      this.mutableStats.eventsReceivedCount += Math.max(1, batch.operations.length);
-      this.mutableStats.eventsRejectedCount += Math.max(1, batch.operations.length);
-      return [decision];
+      return [
+        this.rejectRepairBatchPreLoop(
+          batch,
+          {
+            accepted: false,
+            code: 'REJECTED_INVALID',
+            stateVersion: this.state.stateVersion,
+            decidedAt: now,
+            message: `Forged supplier identity: payload claims ${batch.supplierPeerId} but authenticated transport supplier is ${transportSupplierPeerId}`,
+          },
+          transportSupplierPeerId,
+        ),
+      ];
     }
 
     // 5. Authoritative supplier authorization & generation match (No ?? 1 fallback)
     const activeSupplierGen = this.peerGenerations.get(transportSupplierPeerId);
     if (activeSupplierGen === undefined) {
-      const decision: EngineDecision = {
-        accepted: false,
-        code: 'REJECTED_INVALID',
-        stateVersion: this.state.stateVersion,
-        decidedAt: now,
-        message: `Unknown or unauthorized repair supplier: ${transportSupplierPeerId}`,
-      };
-      this.lastDecision = decision;
-      this.mutableStats.eventsReceivedCount += Math.max(1, batch.operations.length);
-      this.mutableStats.eventsRejectedCount += Math.max(1, batch.operations.length);
-      return [decision];
+      return [
+        this.rejectRepairBatchPreLoop(
+          batch,
+          {
+            accepted: false,
+            code: 'REJECTED_INVALID',
+            stateVersion: this.state.stateVersion,
+            decidedAt: now,
+            message: `Unknown or unauthorized repair supplier: ${transportSupplierPeerId}`,
+          },
+          transportSupplierPeerId,
+        ),
+      ];
     }
 
     if (transportSupplierGen < activeSupplierGen) {
-      const decision: EngineDecision = {
-        accepted: false,
-        code: 'REJECTED_INVALID',
-        stateVersion: this.state.stateVersion,
-        decidedAt: now,
-        message: `Repair batch from stale supplier connection generation ${transportSupplierGen} < active ${activeSupplierGen}`,
-      };
-      this.lastDecision = decision;
-      this.mutableStats.eventsReceivedCount += Math.max(1, batch.operations.length);
-      this.mutableStats.eventsRejectedCount += Math.max(1, batch.operations.length);
-      return [decision];
+      return [
+        this.rejectRepairBatchPreLoop(
+          batch,
+          {
+            accepted: false,
+            code: 'REJECTED_INVALID',
+            stateVersion: this.state.stateVersion,
+            decidedAt: now,
+            message: `Repair batch from stale supplier connection generation ${transportSupplierGen} < active ${activeSupplierGen}`,
+          },
+          transportSupplierPeerId,
+        ),
+      ];
     }
     if (transportSupplierGen > activeSupplierGen) {
-      const decision: EngineDecision = {
-        accepted: false,
-        code: 'REJECTED_INVALID',
-        stateVersion: this.state.stateVersion,
-        decidedAt: now,
-        message: `Repair batch claims unannounced supplier connection generation ${transportSupplierGen} > authorized ${activeSupplierGen}`,
-      };
-      this.lastDecision = decision;
-      this.mutableStats.eventsReceivedCount += Math.max(1, batch.operations.length);
-      this.mutableStats.eventsRejectedCount += Math.max(1, batch.operations.length);
-      return [decision];
+      return [
+        this.rejectRepairBatchPreLoop(
+          batch,
+          {
+            accepted: false,
+            code: 'REJECTED_INVALID',
+            stateVersion: this.state.stateVersion,
+            decidedAt: now,
+            message: `Repair batch claims unannounced supplier connection generation ${transportSupplierGen} > authorized ${activeSupplierGen}`,
+          },
+          transportSupplierPeerId,
+        ),
+      ];
+    }
+
+    // 6. Validate batch container structure and batch-level membershipEpoch (preserving omitted-epoch non-empty Phase 7.3 direct fixtures)
+    if (!batch || typeof batch !== 'object' || Array.isArray(batch) || !Array.isArray(batch.operations)) {
+      return [
+        this.rejectRepairBatchPreLoop(
+          batch,
+          {
+            accepted: false,
+            code: 'REJECTED_INVALID',
+            stateVersion: this.state.stateVersion,
+            decidedAt: now,
+            message: 'Repair batch payload must be an object with an operations array',
+          },
+          transportSupplierPeerId,
+        ),
+      ];
+    }
+
+    if (batch.membershipEpoch !== undefined) {
+      if (
+        typeof batch.membershipEpoch !== 'number' ||
+        !Number.isSafeInteger(batch.membershipEpoch) ||
+        batch.membershipEpoch < 1
+      ) {
+        return [
+          this.rejectRepairBatchPreLoop(
+            batch,
+            {
+              accepted: false,
+              code: 'REJECTED_INVALID',
+              stateVersion: this.state.stateVersion,
+              decidedAt: now,
+              message: `Repair batch has invalid membershipEpoch ${String(batch.membershipEpoch)}`,
+            },
+            transportSupplierPeerId,
+          ),
+        ];
+      }
+      if (batch.membershipEpoch !== this.currentEpoch) {
+        return [
+          this.rejectRepairBatchPreLoop(
+            batch,
+            {
+              accepted: false,
+              code: 'REJECTED_OBSOLETE_EPOCH',
+              stateVersion: this.state.stateVersion,
+              decidedAt: now,
+              message:
+                batch.membershipEpoch < this.currentEpoch
+                  ? `Repair batch from obsolete epoch ${batch.membershipEpoch} < ${this.currentEpoch}`
+                  : `Repair batch from unestablished future epoch ${batch.membershipEpoch} > ${this.currentEpoch}`,
+            },
+            transportSupplierPeerId,
+          ),
+        ];
+      }
+    } else if (batch.operations.length === 0) {
+      return [
+        this.rejectRepairBatchPreLoop(
+          batch,
+          {
+            accepted: false,
+            code: 'REJECTED_INVALID',
+            stateVersion: this.state.stateVersion,
+            decidedAt: now,
+            message: 'Repair batch omitting membershipEpoch must contain at least one operation',
+          },
+          transportSupplierPeerId,
+        ),
+      ];
     }
 
     // Sort batch operations by sequence number to ensure contiguous ingestion
     const sortedOps = [...batch.operations].sort(
-      (a, b) => a.originSequenceNumber - b.originSequenceNumber,
+      (a, b) => (a?.originSequenceNumber ?? 0) - (b?.originSequenceNumber ?? 0),
     );
 
+    const repairObsContext = {
+      source: 'REPAIR_BATCH' as const,
+      requestId: batch.requestId,
+    };
+
     for (const rawOp of sortedOps) {
+      if (!rawOp || typeof rawOp !== 'object') {
+        this.recordRejectedRepairOperation(
+          decisions,
+          repairObsContext,
+          transportSupplierPeerId,
+          undefined,
+          'REJECTED_INVALID',
+          'Repair batch contains malformed non-object operation',
+          now,
+        );
+        continue;
+      }
+
+      // Validate per-operation membershipEpoch before duplicate lookup, pendingQueue.enqueue, or admitOperation
+      const opEpoch = (rawOp as { membershipEpoch?: unknown }).membershipEpoch;
+      if (typeof opEpoch !== 'number' || !Number.isSafeInteger(opEpoch) || opEpoch < 1) {
+        this.recordRejectedRepairOperation(
+          decisions,
+          repairObsContext,
+          transportSupplierPeerId,
+          rawOp,
+          'REJECTED_INVALID',
+          `Repair operation ${String(rawOp.logicalEventId)} has invalid membershipEpoch ${String(opEpoch)}`,
+          now,
+        );
+        continue;
+      }
+
+      if (opEpoch !== this.currentEpoch) {
+        this.recordRejectedRepairOperation(
+          decisions,
+          repairObsContext,
+          transportSupplierPeerId,
+          rawOp,
+          'REJECTED_OBSOLETE_EPOCH',
+          opEpoch < this.currentEpoch
+            ? `Repair operation from obsolete epoch ${opEpoch} < ${this.currentEpoch}`
+            : `Repair operation from unestablished future epoch ${opEpoch} > ${this.currentEpoch}`,
+          now,
+        );
+        continue;
+      }
+
+      if (batch.membershipEpoch !== undefined && opEpoch !== batch.membershipEpoch) {
+        this.recordRejectedRepairOperation(
+          decisions,
+          repairObsContext,
+          transportSupplierPeerId,
+          rawOp,
+          'REJECTED_INVALID',
+          `Repair operation membershipEpoch ${opEpoch} does not match batch membershipEpoch ${batch.membershipEpoch}`,
+          now,
+        );
+        continue;
+      }
+
       // Validate that supplier cannot rewrite originPeerId
       if (batch.originPeerId && rawOp.originPeerId !== batch.originPeerId) {
-        this.mutableStats.eventsReceivedCount++;
-        this.mutableStats.eventsRejectedCount++;
-        const decision: EngineDecision = {
-          accepted: false,
-          code: 'REJECTED_INVALID',
-          stateVersion: this.state.stateVersion,
-          decidedAt: now,
-          message: `Repair batch operation originPeerId ${rawOp.originPeerId} does not match batch originPeerId ${batch.originPeerId}`,
-        };
-        this.lastDecision = decision;
-        decisions.push(decision);
+        this.recordRejectedRepairOperation(
+          decisions,
+          repairObsContext,
+          transportSupplierPeerId,
+          rawOp,
+          'REJECTED_INVALID',
+          `Repair batch operation originPeerId ${rawOp.originPeerId} does not match batch originPeerId ${batch.originPeerId}`,
+          now,
+        );
         continue;
       }
 
@@ -2231,57 +2740,205 @@ export class LeaderlessSyncEngine implements SyncEngine {
         if (missingDep) {
           try {
             this.pendingQueue.enqueue(storedOp);
-            const decision: EngineDecision = {
+            const decision: EngineDecision = Object.freeze({
               accepted: false,
               code: 'BUFFERED_PENDING_DEPENDENCY',
               stateVersion: this.state.stateVersion,
               decidedAt: now,
               message: `Buffered repair operation ${storedOp.logicalEventId} awaiting missing causal dependencies`,
-            };
+            });
             this.lastDecision = decision;
             decisions.push(decision);
+            this.emitOperationOutcome(
+              this.buildOperationOutcome(repairObsContext, decision, storedOp, false),
+            );
           } catch (err) {
-            const decision: EngineDecision = {
+            const decision: EngineDecision = Object.freeze({
               accepted: false,
               code: 'REJECTED_CAPACITY',
               stateVersion: this.state.stateVersion,
               decidedAt: now,
               message: err instanceof Error ? err.message : String(err),
-            };
+            });
             this.lastDecision = decision;
             decisions.push(decision);
+            this.emitOperationOutcome(
+              this.buildOperationOutcome(repairObsContext, decision, storedOp, false),
+            );
           }
           continue;
         }
       }
 
       try {
-        this.admitOperation(storedOp, undefined, now, 'REPAIR_BATCH');
+        this.admitOperation(storedOp, undefined, now, 'REPAIR_BATCH', repairObsContext);
         if (this.lastDecision) {
           decisions.push(this.lastDecision);
         }
       } catch (err) {
         this.mutableStats.eventsReceivedCount++;
         this.mutableStats.eventsRejectedCount++;
-        const code =
-          err instanceof SyncEngineError && err.code === 'IDENTITY_CONFLICT_DETECTED'
-            ? 'REJECTED_IDENTITY_CONFLICT'
-            : err instanceof SyncEngineError && err.code === 'SEQUENCE_COLLISION_DETECTED'
-              ? 'REJECTED_SEQUENCE_CONFLICT'
-              : 'REJECTED_INVALID';
-        const decision: EngineDecision = {
+        const decision: EngineDecision = Object.freeze({
           accepted: false,
-          code,
+          code: this.mapRepairIngestionErrorCode(err),
           stateVersion: this.state.stateVersion,
           decidedAt: now,
           message: err instanceof Error ? err.message : String(err),
-        };
+        });
         this.lastDecision = decision;
         decisions.push(decision);
+        this.emitOperationOutcome(
+          this.buildOperationOutcome(repairObsContext, decision, storedOp, false),
+        );
       }
     }
 
     return decisions;
+  }
+
+  private mapRepairIngestionErrorCode(err: unknown): EngineDecisionCode {
+    if (err instanceof SyncEngineError) {
+      switch (err.code) {
+        case 'IDENTITY_CONFLICT_DETECTED':
+          return 'REJECTED_IDENTITY_CONFLICT';
+        case 'SEQUENCE_COLLISION_DETECTED':
+          return 'REJECTED_SEQUENCE_CONFLICT';
+        case 'REJECTED_OUTSIDE_HORIZON':
+          return 'REJECTED_OUTSIDE_HORIZON';
+        case 'REJECTED_CAPACITY':
+          return 'REJECTED_CAPACITY';
+        case 'INVALID_CAUSAL_TIMESTAMP':
+        case 'INVALID_LOGICAL_TIMESTAMP':
+        case 'CLOCK_REGRESSION':
+          return 'REJECTED_CAUSAL_VIOLATION';
+      }
+    }
+    return 'REJECTED_INVALID';
+  }
+
+  private rejectRepairBatchPreLoop(
+    batch: OperationBatchPayload,
+    decision: EngineDecision,
+    authenticSenderPeerId: string | undefined,
+  ): EngineDecision {
+    const frozenDecision = Object.freeze({ ...decision });
+    this.lastDecision = frozenDecision;
+    const opsCount = Array.isArray(batch?.operations) ? batch.operations.length : 0;
+    this.mutableStats.eventsReceivedCount += Math.max(1, opsCount);
+    this.mutableStats.eventsRejectedCount += Math.max(1, opsCount);
+    this.emitOperationOutcome(
+      Object.freeze({
+        scope: 'BATCH',
+        source: 'REPAIR_BATCH',
+        decision: frozenDecision,
+        requestId: typeof batch?.requestId === 'string' ? batch.requestId : undefined,
+        originPeerId:
+          typeof batch?.originPeerId === 'string' && batch.originPeerId.length > 0
+            ? batch.originPeerId
+            : undefined,
+        senderPeerId: authenticSenderPeerId,
+        membershipEpoch:
+          typeof batch?.membershipEpoch === 'number' && Number.isFinite(batch.membershipEpoch)
+            ? batch.membershipEpoch
+            : undefined,
+        logicalEventId: undefined,
+        messageType: undefined,
+        logicalTimestamp: undefined,
+        originSequenceNumber: undefined,
+      }),
+    );
+    return frozenDecision;
+  }
+
+  private recordRejectedRepairOperation(
+    decisions: EngineDecision[],
+    repairObsContext: { readonly source: OperationOutcomeSource; readonly requestId?: string },
+    senderPeerId: string,
+    rawOp: Partial<StoredOperation> | undefined,
+    code: EngineDecisionCode,
+    message: string,
+    decidedAt: number,
+  ): void {
+    this.mutableStats.eventsReceivedCount++;
+    this.mutableStats.eventsRejectedCount++;
+    const decision: EngineDecision = Object.freeze({
+      accepted: false,
+      code,
+      stateVersion: this.state.stateVersion,
+      decidedAt,
+      message,
+    });
+    this.lastDecision = decision;
+    decisions.push(decision);
+    const rawEpoch = rawOp?.membershipEpoch;
+    const rawTs = rawOp?.logicalTimestamp;
+    const rawSeq = rawOp?.originSequenceNumber;
+    this.emitOperationOutcome(
+      Object.freeze({
+        scope: 'OPERATION',
+        source: repairObsContext.source,
+        decision,
+        requestId: repairObsContext.requestId,
+        originPeerId: typeof rawOp?.originPeerId === 'string' ? rawOp.originPeerId : undefined,
+        senderPeerId,
+        membershipEpoch:
+          typeof rawEpoch === 'number' && Number.isFinite(rawEpoch) ? rawEpoch : undefined,
+        logicalEventId: typeof rawOp?.logicalEventId === 'string' ? rawOp.logicalEventId : undefined,
+        messageType: typeof rawOp?.messageType === 'string' ? rawOp.messageType : undefined,
+        logicalTimestamp:
+          typeof rawTs === 'number' && Number.isFinite(rawTs) ? rawTs : undefined,
+        originSequenceNumber:
+          typeof rawSeq === 'number' && Number.isFinite(rawSeq) ? rawSeq : undefined,
+        reorderedReplay: false,
+      }),
+    );
+  }
+
+  private buildOperationOutcome(
+    context: { readonly source: OperationOutcomeSource; readonly requestId?: string },
+    decision: EngineDecision,
+    op: StoredOperation,
+    reorderedReplay: boolean,
+  ): Readonly<OperationOutcomeObservation> {
+    const frozenDecision = Object.isFrozen(decision) ? decision : Object.freeze({ ...decision });
+    return Object.freeze({
+      scope: 'OPERATION',
+      source: context.source,
+      decision: frozenDecision,
+      requestId: context.requestId,
+      originPeerId: op.originPeerId,
+      senderPeerId: op.senderPeerId,
+      membershipEpoch: op.membershipEpoch,
+      logicalEventId: op.logicalEventId,
+      messageType: op.messageType,
+      logicalTimestamp: op.logicalTimestamp,
+      originSequenceNumber: op.originSequenceNumber,
+      reorderedReplay,
+    });
+  }
+
+  private emitOperationOutcome(observation: Readonly<OperationOutcomeObservation>): void {
+    const frozenObservation = Object.isFrozen(observation)
+      ? observation
+      : Object.freeze({
+          ...observation,
+          decision: Object.isFrozen(observation.decision)
+            ? observation.decision
+            : Object.freeze({ ...observation.decision }),
+        });
+
+    if (this.recoveryActive) {
+      this.deferredOperationOutcomes.push(frozenObservation);
+      return;
+    }
+
+    for (const listener of this.operationOutcomeListeners) {
+      try {
+        listener(frozenObservation);
+      } catch {
+        this.mutableStats.listenerErrorCount++;
+      }
+    }
   }
 
   /**
@@ -2328,7 +2985,10 @@ export class LeaderlessSyncEngine implements SyncEngine {
     }
   }
 
-  private recordDecision(event: AnyControlSyncEvent, decision: EngineDecision): void {
+  private recordDecision(
+    event: AnyControlSyncEvent | undefined,
+    decision: EngineDecision,
+  ): void {
     this.mutableStats.eventsReceivedCount++;
     this.lastDecision = decision;
     if (decision.accepted) {
@@ -2336,7 +2996,9 @@ export class LeaderlessSyncEngine implements SyncEngine {
     } else {
       this.mutableStats.eventsRejectedCount++;
     }
-    this.notifyDecision(event, decision);
+    if (event) {
+      this.notifyDecision(event, decision);
+    }
   }
 
   private notifyDecision(event: AnyControlSyncEvent, decision: EngineDecision): void {
@@ -2828,7 +3490,11 @@ export class LeaderlessSyncEngine implements SyncEngine {
     this.disposed = true;
     this.stateChangeListeners.clear();
     this.decisionListeners.clear();
+    this.operationOutcomeListeners.clear();
     this.peerGenerationListeners.clear();
+    this.deferredStateChanges.length = 0;
+    this.deferredDecisions.length = 0;
+    this.deferredOperationOutcomes.length = 0;
     this.operationLog.dispose();
     this.pendingQueue.clear();
   }

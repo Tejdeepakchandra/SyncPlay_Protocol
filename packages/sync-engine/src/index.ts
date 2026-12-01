@@ -20,6 +20,10 @@ export type {
   SyncEngineConfig,
   StateChangeListener,
   DecisionListener,
+  OperationOutcomeScope,
+  OperationOutcomeSource,
+  OperationOutcomeObservation,
+  OperationOutcomeListener,
   Unsubscribe,
   SyncEngine,
 } from './types.js';
